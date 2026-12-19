@@ -1,0 +1,31 @@
+# 自己填写的配置，不要提交
+xzui.conf
+lvapp/ha_config.h
+lvapp/lv_conf.h
+device/duilite_profile.txt
+
+# 备份
+backup/
+*.bak
+*.bak.*
+*.prev
+
+# 临时目录和运行日志
+serve/
+logs/
+
+# 编译产物（prebuilt/ 里的两个文件除外）
+build/
+*.o
+*.so
+!prebuilt/*.so
+xzlv
+xzlv.stripped
+xzlaunch
+__pycache__/
+*.pyc
+
+# 抓图和临时文件（README 里用的配图除外）
+*.png
+!docs/images/*.png
+snap*.txt

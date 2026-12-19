@@ -1,0 +1,21 @@
+# xzui 的运行配置。放到设备的 /var/upgrade/xzui.conf。
+# 每行一项：名字=值，等号两边不要加空格，# 开头的行是注释。不需要的项可以不写。
+# 不接 Home Assistant 时，这个文件可以不要。
+
+# Home Assistant（可选）
+# ha_host：Home Assistant 所在机器的 IP 地址
+# ha_port：端口，默认 8123，用默认值时可以不写这一行
+# ha_token：长期访问令牌（Home Assistant 里：头像 → 安全 → 长期访问令牌）
+ha_host=192.168.1.100
+ha_port=8123
+ha_token=在这里填入长期访问令牌
+
+# NAS 信息页（可选）。地址是 NAS 上监控程序 fnos-mon.py 所在机器的 IP 地址，
+# 端口默认是 8091。不需要这一页时，不写这两行即可。
+# fn_host=192.168.1.100
+# fn_port=8091
+
+# 电脑信息页（可选）。地址是 MCP 网关所在机器的 IP 地址，端口默认是 8090。
+# 需要先按 README 里"接入 MCP"一节的做法，把 Argus 的 MCP 服务接到网关上。
+# pc_host=192.168.1.100
+# pc_port=8090
