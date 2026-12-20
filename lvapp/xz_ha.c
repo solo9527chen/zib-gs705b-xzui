@@ -32,7 +32,6 @@ typedef struct {
     char path[96];
     char body[320];
     int local;             /* 1: 发给设备本机 xwebd；0: 发给 HA */
-    int lights_off;        /* 1: 关闭 Home Assistant 里的所有灯（忽略 path 和 body） */
 } ha_cmd_t;
 
 #define Q_N 8
@@ -693,58 +692,6 @@ static int q_push(const ha_cmd_t *c)
     return ok;
 }
 
-/* 关闭 Home Assistant 里的所有灯。这个版本的 Home Assistant 不支持用 entity_id: all 一次指定全部
-   （实测返回 400），所以分两步：先用模板接口查出所有灯，再一次性关闭。
-   两步都在后台线程里做，结果放在 g_lo_state、g_lo_count 里。 */
-static volatile int g_lo_state = 0;      /* 0 没有进行中的请求；1 进行中；2 成功；3 失败 */
-static volatile int g_lo_count = 0;      /* 成功时是灯的数量 */
-
-static void lights_off_do(int dry_run)
-{
-    static const char list_req[] =
-        "{\"template\":\"{{ states.light | map(attribute='entity_id') | join(',') }}\"}";
-    static char resp[2048];
-    char list[1200];
-    int o = 0;
-    int len = http_req(xz_conf(XC_HA_HOST), xz_conf_port(XC_HA_PORT), xz_ha_auth(), "POST", "/api/template",
-                       list_req, resp, 1024);
-    /* 模板接口返回的是纯文本，内容形如 light.a,light.b */
-    if (len > 0) {
-        for (int i = 0; i < len && resp[i] != '\n' && o < (int)sizeof(list) - 1; i++) list[o++] = resp[i];
-    }
-    list[o] = 0;
-    g_lo_count = 0;
-    if (!o) { g_lo_state = 3; return; }
-    for (int i = 0; i < o; i++) if (list[i] == ',') g_lo_count++;
-    g_lo_count++;
-    if (dry_run) { g_lo_state = 2; return; }       /* 只测试查询这一步，不真的关灯 */
-    char body[1280];
-    snprintf(body, sizeof(body), "{\"entity_id\":\"%s\"}", list);
-    int r = http_req(xz_conf(XC_HA_HOST), xz_conf_port(XC_HA_PORT), xz_ha_auth(), "POST",
-                     "/api/services/light/turn_off", body, resp, 256);
-    g_lo_state = r >= 0 ? 2 : 3;
-}
-
-int ha_lights_off_request(int dry_run)
-{
-    if (!xz_conf(XC_HA_HOST)[0]) return -1;
-    ha_cmd_t c;
-    memset(&c, 0, sizeof(c));
-    c.lights_off = dry_run ? 2 : 1;
-    if (!q_push(&c)) return -1;
-    g_lo_state = 1;
-    return 0;
-}
-
-/* 查询"关闭所有灯"的结果：0 没有请求或正在进行，1 成功（*count 是灯的数量），-1 失败 */
-int ha_lights_off_result(int *count)
-{
-    if (count) *count = g_lo_count;
-    if (g_lo_state == 2) return 1;
-    if (g_lo_state == 3) return -1;
-    return 0;
-}
-
 static void *ha_worker(void *arg)
 {
     (void)arg;
@@ -760,11 +707,7 @@ static void *ha_worker(void *arg)
 
         /* 执行控制命令 */
         while (q_pop(&c)) {
-            if (c.lights_off) {
-                if (xz_conf(XC_HA_HOST)[0]) lights_off_do(c.lights_off == 2);
-                else g_lo_state = 3;
-            }
-            else if (c.local) http_req("127.0.0.1", 8080, NULL, "POST", c.path, NULL, resp, 256);
+            if (c.local) http_req("127.0.0.1", 8080, NULL, "POST", c.path, NULL, resp, 256);
             else if (xz_conf(XC_HA_HOST)[0])
                 http_req(xz_conf(XC_HA_HOST), xz_conf_port(XC_HA_PORT), xz_ha_auth(), "POST", c.path,
                          c.body[0] ? c.body : NULL, resp, 512);

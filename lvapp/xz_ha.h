@@ -72,13 +72,6 @@ int ha_control(const char *eid, const char *service, const char *extra_json);
 /* 请求设备本机 xwebd(127.0.0.1:8080) 的接口（异步），如 /api/assistant/abort */
 int xz_local_post(const char *path);
 
-/* 请求关闭 Home Assistant 里的所有灯（异步，由后台线程执行：先查出所有灯，再一次性关闭）。成功返回 0。
-   dry_run 不为 0 时只查出灯的数量，不真的关灯（测试用） */
-int ha_lights_off_request(int dry_run);
-
-/* 查询"关闭所有灯"的结果：0 还没有结果，1 成功（*count 是灯的数量），-1 失败 */
-int ha_lights_off_result(int *count);
-
 /* 同步调用电脑信息来源的一个查询接口。
    tool 是带 pc__ 前缀的工具名，arguments_json 是参数的 JSON 文本，没有参数时传 "{}"。
    成功返回响应体长度，把 JSON 写进 buf；失败返回负数。 */

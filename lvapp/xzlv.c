@@ -23,8 +23,11 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -67,12 +70,10 @@
 static void panel_btn_cb(lv_event_t *e);
 static void fn_detail_show(int k);
 static void scr_sec_set(int i);         /* 设置页：设置息屏时间 */
-static void cfm_show(int show);         /* 设置页：显示或隐藏确认框 */
-static int cfm_visible(void);
-static void toast_show(const char *txt);
+static void bright_set(int i);          /* 设置页：设置屏幕亮度 */
 static int xz_mq_send(const char *dest, uint32_t type, const char *text);
 static void yield_begin(uint32_t delay_ungrab_ms);
-static int g_lo_shown;                   /* "全部关灯"的结果已经提示过了 */
+static void bright_apply(void);        /* 把屏幕亮度改成选定的档位 */
 static lv_obj_t *g_ha_empty;      /* 没有设备时智能家居页上的提示 */
 static void vol_set(int v);
 static void vol_step(int delta);
@@ -82,7 +83,7 @@ static void handle_back_key(void);   /* 返回键（按键码 30）：返回上�
 static void handle_wake_key(void);   /* 顶部的独立对话键（按键码 167）：唤醒小智并让屏（定义在后面） */
 static lv_obj_t *fn_card(lv_obj_t *parent, int x, int y, int w, int h, const char *title);  /* 通用卡（飞牛/电脑页共用） */
 static lv_obj_t *fn_arc(lv_obj_t *parent, int x, int y, int size, lv_obj_t **lbl_out, const char *txt);
-static int g_vol = 40;            /* 硬件音量 0-40（tinymix "DAC PA Volume"），开机已是最大 */
+static int g_vol = 0;             /* 系统音量 0-40（见"音量"一节）；按下音量键时会先读取当前的值 */
 
 /* ================= 显示：后台缓冲 + 旋转拷贝 ================= */
 static int g_fb_fd = -1;
@@ -400,39 +401,66 @@ static int g_grabbed;   /* xzui 是否已 EVIOCGRAB event2 */
  * 原厂系统的待机、屏保计时仍然由原来的保活办法压住，这里没有改它。
  * 息屏期间触摸屏和按键仍然由 xzui 读取：第一下触摸只用来点亮屏幕，不会点到屏幕上的东西；
  * 按键会先点亮屏幕，再照常处理。 */
-#define PREFS_PATH "/var/upgrade/xzui_prefs"    /* 息屏时间保存在这里，不改 xzui.conf */
+#define PREFS_PATH "/var/upgrade/xzui_prefs"    /* 息屏时间和屏幕亮度保存在这里，不改 xzui.conf */
+#define BRIGHT_NODE "/sys/class/backlight/owl_backlight/brightness"   /* 亮度，范围 0 到 900 */
 static int g_screen_off;                 /* 1：背光被 xzui 关掉了 */
 static int g_scr_sec;                    /* 息屏时间（秒），0 表示常亮 */
+static int g_bright;                     /* 屏幕亮度的目标值；0 表示没有选过，这时不去改动系统的亮度 */
 static uint32_t g_act_ms;                /* 最近一次操作的时间 */
 
 static void screen_backlight(int on)
 {
-    if (on) { bl_set(BL_POWER, "0"); bl_set(BL_ONOFF, "1"); }
+    if (on) { bl_set(BL_POWER, "0"); bl_set(BL_ONOFF, "1"); bright_apply(); }
     else { bl_set(BL_POWER, "1"); bl_set(BL_ONOFF, "0"); }
     g_screen_off = !on;
     printf("screen %s\n", on ? "on" : "off");
 }
 
-/* 读取保存的息屏时间。没有设置文件时是常亮 */
-static void prefs_load(void)
+/* ================= 屏幕亮度 =================
+ * 只有在设置页选过亮度之后（g_bright 不为 0），xzui 才去管亮度；没有选过时，亮度由系统自己决定。
+ * 小智在每次对话结束时会把自己的亮度写进去，所以对话结束时、以及之后每隔一段时间，
+ * 都要把亮度改回选定的档位。屏幕息屏期间不写。 */
+static void bright_apply(void)
 {
-    g_scr_sec = 0;
-    FILE *f = fopen(PREFS_PATH, "r");
-    int v;
+    if (g_bright <= 0 || g_screen_off) return;
+    int cur = -1;
+    FILE *f = fopen(BRIGHT_NODE, "r");
     if (f) {
-        if (fscanf(f, "screen_off=%d", &v) == 1 && v >= 0 && v <= 3600) g_scr_sec = v;
+        if (fscanf(f, "%d", &cur) != 1) cur = -1;
+        fclose(f);
+    }
+    if (cur == g_bright) return;                     /* 已经是这个亮度，不用写 */
+    f = fopen(BRIGHT_NODE, "w");
+    if (f) {
+        fprintf(f, "%d", g_bright);
         fclose(f);
     }
 }
 
-/* 保存息屏时间。先写到临时文件再改名：万一写到一半断电，原来的设置还是好的 */
+/* 读取保存的设置。没有设置文件时，息屏时间是常亮，亮度没有选过 */
+static void prefs_load(void)
+{
+    g_scr_sec = 0;
+    g_bright = 0;
+    FILE *f = fopen(PREFS_PATH, "r");
+    char ln[64];
+    int v;
+    if (!f) return;
+    while (fgets(ln, sizeof(ln), f)) {
+        if (sscanf(ln, "screen_off=%d", &v) == 1 && v >= 0 && v <= 3600) g_scr_sec = v;
+        else if (sscanf(ln, "brightness=%d", &v) == 1 && v >= 0 && v <= 900) g_bright = v;
+    }
+    fclose(f);
+}
+
+/* 保存设置。先写到临时文件再改名：万一写到一半断电，原来的设置还是好的 */
 static void prefs_save(void)
 {
     char tmp[80];
     snprintf(tmp, sizeof(tmp), "%s.tmp", PREFS_PATH);
     FILE *f = fopen(tmp, "w");
     if (!f) { printf("prefs: cannot write %s\n", tmp); return; }
-    fprintf(f, "screen_off=%d\n", g_scr_sec);
+    fprintf(f, "screen_off=%d\nbrightness=%d\n", g_scr_sec, g_bright);
     fclose(f);
     if (rename(tmp, PREFS_PATH) != 0) printf("prefs: rename failed errno=%d\n", errno);
     sync();
@@ -498,6 +526,7 @@ static void yield_end(void)
     lv_obj_invalidate(lv_scr_act());
     printf("screen resumed (%u ms after idle)\n", g_quiet_ms ? (unsigned)(now_ms() - g_quiet_ms) : 0);
     g_act_ms = now_ms();                 /* 从回到 xzui 的这一刻起重新计算息屏时间 */
+    bright_apply();                      /* 小智会在对话结束时改动亮度，这里马上改回来 */
     mod_ensure();                      /* 对话结束了，让 launcher 回到"不重画"的状态 */
 }
 
@@ -742,6 +771,7 @@ static void timer_keepalive(lv_timer_t *t)
         if (bl_set(BL_POWER, "0") != 0 || bl_set(BL_ONOFF, "1") != 0) {
             /* 写失败一次不致命，下一轮再试 */
         }
+        bright_apply();                 /* 屏幕亮着的时候，保证亮度是选定的档位 */
     }
     /* 2) 喂 msg_server：空 EV_SYN 重置屏保计时（不 grab 时用；grab 时停写避免污染自己） */
     if (!g_grabbed && g_wakeup_fd >= 0) {
@@ -932,11 +962,9 @@ enum {
     BTN_FN_CARD = 60,         /* 60~63：飞牛总览页 4 张大卡（CPU/内存/存储/网络） */
     BTN_FN_TAB = 70,          /* 70~73：飞牛详情页左侧的 4 个标签（处理器/内存/存储/网络） */
     BTN_SCR_BASE = 200,       /* 200~203：设置页的息屏时间（常亮、30 秒、1 分钟、5 分钟） */
+    BTN_BRI_BASE = 204,       /* 204~207：设置页的屏幕亮度（最亮、亮、标准、较暗） */
     BTN_SCR_OFF_NOW = 210,    /* 设置页：立即息屏 */
     BTN_STOCK_SETTING = 211,  /* 设置页：打开原厂设置 */
-    BTN_LIGHTS_OFF = 212,     /* 设置页：全部关灯 */
-    BTN_CFM_OK = 220,         /* 确认框：确定 */
-    BTN_CFM_CANCEL,           /* 确认框：取消 */
     BTN_REL_BASE = 100        /* 100 起：控制面板里设备附属的开关/按钮 */
 };
 
@@ -963,16 +991,39 @@ static void btn_set_active(lv_obj_t *b, int active)
 }
 
 /* ================= 音量 =================
- * 设备无物理音量键（event0 只有电源键，event2 只有触摸）。
- * 底栏保留 -/+ 触摸按钮作为"音量键"，按下时弹出音量控制条，3 秒无操作后自动消失。
- * 音量直接写硬件 tinymix "DAC PA Volume"（0-40）。 */
+ * 调的是原厂的"系统音量"（0 到 40），小智的声音和原厂的声音都按它的大小输出。
+ * 原厂桌面处理音量键时，调用原厂接口 sound_set_sys_volume，每按一次把音量加减 4。
+ * 这个接口没有直接操作硬件，它给原厂的消息服务 msg_server 发一条消息。xzui 加载不了原厂的接口库，
+ * 所以这里按照同样的格式自己发送：通过本地套接字连接 /tmp/service/msg_server，
+ * 发送 16 字节的命令头 [命令码, 是否需要回复, 0, 内容长度]，后面跟着内容。
+ *   设置音量：命令码 0x456，内容是 4 字节的音量值，不需要回复
+ *   读取音量：命令码 0x457，需要回复。回复的头是 [结果（1 表示成功）, 0, 0, 内容长度]，后面是 4 字节的音量值
+ * 原厂接口在发送之前，会按下面第一张表把音量换成一个较小的值，读回来的时候再按第二张表换算回去。
+ * 这里沿用同样的换算，所以这里的音量和原厂音量条上的一致。
+ * （两张表取自原厂接口库 libmsg_server_api.so。原厂的 louder_volume_mode 设置打开时，原厂接口不做换算；
+ * 这里没有读取这个设置，仍然按换算处理。）
+ * 按下音量键时弹出音量条，3 秒之后自动消失。 */
 static lv_obj_t *g_vol_lbl, *g_vol_btn_dn, *g_vol_btn_up;
 static lv_obj_t *g_volpop = NULL;      /* 浮动音量条 */
 static lv_obj_t *g_volpop_bar = NULL;  /* 音量条填充 */
 static lv_obj_t *g_volpop_lbl = NULL;
 #define VOL_MIN 0
 #define VOL_MAX 40
+#define VOL_STEP 4                      /* 每按一次音量键变化的量，和原厂相同 */
+#define VOL_SRV_PATH "/tmp/service/msg_server"
 #define VOLPOP_TRACK_W 368    /* 音量条槽内宽（填充最大到这么宽） */
+/* 发送时的换算：音量在 [最小值, 最大值] 之间时，换成第三列的值 */
+static const int VOL_MAP[11][3] = {
+    { 0, 0, 0 },    { 1, 4, 14 },   { 5, 8, 18 },   { 9, 12, 20 },  { 13, 16, 22 },
+    { 17, 20, 24 }, { 21, 24, 26 }, { 25, 28, 28 }, { 29, 32, 29 }, { 33, 36, 30 },
+    { 37, 40, 32 },
+};
+/* 读取时的换算：msg_server 返回的值在 [最小值, 最大值] 之间时，换回第三列的音量 */
+static const int VOL_REF[11][3] = {
+    { 0, 0, 0 },    { 1, 14, 4 },   { 15, 18, 8 },  { 19, 20, 12 }, { 21, 22, 16 },
+    { 23, 24, 20 }, { 25, 26, 24 }, { 27, 28, 28 }, { 29, 29, 32 }, { 30, 30, 36 },
+    { 31, 40, 40 },
+};
 
 static void vol_label_update(void)
 {
@@ -1015,18 +1066,104 @@ static void volpop_show(void)
     }
 }
 
-/* 读真实 DAC 音量（tinymix "DAC PA Volume" 输出形如 "DAC PA Volume: 20 (range...)"），失败返回 -1 */
-static int vol_get_hw(void)
+/* 从套接字读取 n 个字节。每次等待最多 1 秒，msg_server 没有回复时返回 -1 */
+static int vol_rd(int fd, void *buf, int n)
 {
-    FILE *p = popen("tinymix \"DAC PA Volume\" 2>/dev/null", "r");
-    if (!p) return -1;
-    char buf[128]; int v = -1;
-    if (fgets(buf, sizeof(buf), p)) {
-        char *c = strchr(buf, ':');
-        if (c) { v = atoi(c + 1); }
+    unsigned char *p = buf;
+    while (n > 0) {
+        fd_set rs;
+        struct timeval tv;
+        FD_ZERO(&rs);
+        FD_SET(fd, &rs);
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        int r = select(fd + 1, &rs, NULL, NULL, &tv);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        r = recv(fd, p, n, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        p += r;
+        n -= r;
     }
-    pclose(p);
+    return 0;
+}
+
+/* 把 n 个字节全部写进套接字，失败返回 -1 */
+static int vol_wr(int fd, const void *buf, int n)
+{
+    const unsigned char *p = buf;
+    while (n > 0) {
+        int r = send(fd, p, n, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        p += r;
+        n -= r;
+    }
+    return 0;
+}
+
+/* 连接 msg_server，返回套接字，失败返回 -1。本端的地址和原厂的做法相同，后面带上自己的进程号 */
+static int vol_connect(void)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s_%d", VOL_SRV_PATH, (int)getpid());
+    unlink(a.sun_path);
+    if (bind(fd, (struct sockaddr *)&a, (socklen_t)(strlen(a.sun_path) + 2)) != 0) {
+        close(fd);
+        return -1;
+    }
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    strcpy(a.sun_path, VOL_SRV_PATH);
+    if (connect(fd, (struct sockaddr *)&a, (socklen_t)(strlen(a.sun_path) + 2)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* 读取当前的系统音量（0 到 40），失败返回 -1 */
+static int vol_get(void)
+{
+    int fd = vol_connect();
+    if (fd < 0) return -1;
+    uint32_t req[4] = { 0x457, 1, 0, 0 };
+    uint32_t rep[8];
+    int v = -1;
+    if (vol_wr(fd, req, sizeof(req)) == 0 && vol_rd(fd, rep, 16) == 0 && rep[0] == 1 && rep[3] == 4 &&
+        vol_rd(fd, rep + 4, 4) == 0) {
+        v = (int)(int32_t)rep[4];
+        for (int i = 0; i < 11; i++)
+            if (v >= VOL_REF[i][0] && v <= VOL_REF[i][1]) { v = VOL_REF[i][2]; break; }
+    }
+    close(fd);
     return v;
+}
+
+/* 把系统音量 v（0 到 40）发给 msg_server，成功返回 0 */
+static int vol_send(int v)
+{
+    for (int i = 0; i < 11; i++)
+        if (v >= VOL_MAP[i][0] && v <= VOL_MAP[i][1]) { v = VOL_MAP[i][2]; break; }
+    int fd = vol_connect();
+    if (fd < 0) return -1;
+    uint32_t req[5] = { 0x456, 0, 0, 4, (uint32_t)v };
+    int rc = vol_wr(fd, req, sizeof(req));
+    close(fd);
+    return rc;
 }
 
 /* 按键提示音：已取消（原厂 tinyplay 会继承 grab 的 event2 fd 导致触摸失效，自编译又太麻烦）。
@@ -1035,23 +1172,22 @@ static void vol_beep(void)
 {
 }
 
+/* 设置系统音量（0 到 40）。发送成功才更新音量条 */
 static void vol_set(int v)
 {
     if (v < VOL_MIN) v = VOL_MIN;
     if (v > VOL_MAX) v = VOL_MAX;
-    g_vol = v;
-    char cmd[64];
-    snprintf(cmd, sizeof(cmd), "tinymix \"DAC PA Volume\" %d >/dev/null 2>&1", v);
-    system(cmd);
+    if (vol_send(v) != 0) printf("volume: set %d failed errno=%d\n", v, errno);
+    else g_vol = v;
     vol_label_update();
 }
 
-/* 音量 +/-：先以真实硬件值为基准，避免内部计数与实际 DAC 不一致（如被 sair/系统改过） */
+/* 音量 +/-：先读取当前的系统音量，再加减一档（原厂桌面处理音量键也是这样做的） */
 static void vol_step(int delta)
 {
-    int hw = vol_get_hw();
-    if (hw >= 0) g_vol = hw;      /* 同步真实值 */
-    vol_set(g_vol + delta);
+    int cur = vol_get();
+    if (cur >= 0) g_vol = cur;
+    vol_set(g_vol + delta * VOL_STEP);
     vol_beep();
     volpop_show();
 }
@@ -1278,7 +1414,6 @@ static void handle_wake_key(void)
  * 对话中按下 = 结束对话并回到 xzui（在 handle_key 里处理）。 */
 static void handle_home_key(void)
 {
-    cfm_show(0);                       /* 确认框开着时，先关掉确认框 */
     panel_close();
     fn_view_show(0);
     if (g_tv) lv_obj_set_tile_id(g_tv, 0, 0, LV_ANIM_OFF);
@@ -1290,7 +1425,6 @@ static void handle_home_key(void)
  * 没有可以退出的二级界面时不做任何事。对话中按下 = 退出对话回到 xzui（在 handle_key 里处理）。 */
 static void handle_back_key(void)
 {
-    if (cfm_visible()) { cfm_show(0); return; }     /* 确认框开着：关掉它 */
     if (g_panel_dev >= 0) { panel_close(); return; }     /* 控制面板盖在任何一屏上面，先关它 */
     if (g_fn_view) fn_view_show(0);
 }
@@ -1523,16 +1657,9 @@ static void panel_btn_cb(lv_event_t *e)
     if (id == BTN_FN_BACK) { fn_view_show(0); return; }
     /* ---- 设置页 ---- */
     if (id >= BTN_SCR_BASE && id < BTN_SCR_BASE + 4) { scr_sec_set(id - BTN_SCR_BASE); return; }
+    if (id >= BTN_BRI_BASE && id < BTN_BRI_BASE + 4) { bright_set(id - BTN_BRI_BASE); return; }
     if (id == BTN_SCR_OFF_NOW) { screen_backlight(0); return; }
     if (id == BTN_STOCK_SETTING) { stock_setting_open(); return; }
-    if (id == BTN_LIGHTS_OFF) { cfm_show(1); return; }
-    if (id == BTN_CFM_OK) {
-        cfm_show(0);
-        if (ha_lights_off_request(0) == 0) { g_lo_shown = 0; toast_show("正在关闭所有的灯…"); }
-        else toast_show("没有配置 Home Assistant");
-        return;
-    }
-    if (id == BTN_CFM_CANCEL) { cfm_show(0); return; }
     if (g_panel_dev < 0 || g_panel_dev >= g_n) return;
     if (id == BTN_CLOSE) { panel_close(); return; }
 
@@ -2208,46 +2335,12 @@ static void timer_pc(lv_timer_t *t)
 }
 
 /* ---------- 板块：设置 ----------
-   布局是左右两列、上下两行，共四张卡：息屏时间、立即息屏、原厂设置、全部关灯。
+   布局是左右两列、上下两行，共四张卡：息屏时间、立即息屏、屏幕亮度、原厂设置。
    这里每一项都只在用户点了之后才起作用；不进这一页、不点这些按钮时，设备的行为和没有这一页时完全一样。 */
 static const int SCR_SECS[4] = { 0, 30, 60, 300 };      /* 息屏时间的四个选项（秒），0 表示常亮 */
+static const int BRIGHT_VALS[4] = { 800, 600, 400, 200 };   /* 屏幕亮度的四个档位，范围是 0 到 900；400 是系统默认的亮度 */
 static lv_obj_t *g_set_scr_btn[4];
-static lv_obj_t *g_cfm, *g_toast;        /* 确认框、提示条 */
-static lv_timer_t *g_toast_timer;
-static int g_lo_shown;                   /* "全部关灯"的结果已经提示过了 */
-static int g_lo_dry;                     /* 调试：这次只查询、不关灯 */
-
-static void toast_hide_cb(lv_timer_t *t)
-{
-    LV_UNUSED(t);
-    if (g_toast) lv_obj_add_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
-}
-
-/* 在屏幕下方显示一行提示，3 秒后消失 */
-static void toast_show(const char *txt)
-{
-    if (!g_toast) return;
-    label_set(lv_obj_get_child(g_toast, 0), txt);
-    lv_obj_clear_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_foreground(g_toast);
-    if (g_toast_timer) lv_timer_reset(g_toast_timer);
-    else g_toast_timer = lv_timer_create(toast_hide_cb, 3000, NULL);
-}
-
-static void cfm_show(int show)
-{
-    if (!g_cfm) return;
-    if (show) {
-        lv_obj_move_foreground(g_cfm);       /* 页面是后来重建的，画在确认框上面，所以显示时要移到最上层 */
-        lv_obj_clear_flag(g_cfm, LV_OBJ_FLAG_HIDDEN);
-    }
-    else lv_obj_add_flag(g_cfm, LV_OBJ_FLAG_HIDDEN);
-}
-
-static int cfm_visible(void)
-{
-    return g_cfm && !lv_obj_has_flag(g_cfm, LV_OBJ_FLAG_HIDDEN);
-}
+static lv_obj_t *g_set_bri_btn[4];
 
 /* 设置息屏时间并保存 */
 static void scr_sec_set(int i)
@@ -2259,20 +2352,40 @@ static void scr_sec_set(int i)
     prefs_save();
 }
 
+/* 设置屏幕亮度并保存 */
+static void bright_set(int i)
+{
+    if (i < 0 || i > 3) return;
+    g_bright = BRIGHT_VALS[i];
+    bright_apply();
+    for (int k = 0; k < 4; k++)
+        if (g_set_bri_btn[k]) lv_obj_set_style_bg_color(g_set_bri_btn[k], C(k == i ? C_BTN_PR : C_BTN), 0);
+    prefs_save();
+}
+
+/* 一张带四个选项按钮的卡片（息屏时间和屏幕亮度共用）：当前选中的那一项用蓝色突出 */
+static lv_obj_t *set_card_4(lv_obj_t *tile, int x, int y, int w, int h, const char *title,
+                            const char *const names[4], const int values[4], int cur,
+                            lv_obj_t **btns, int id_base)
+{
+    lv_obj_t *c = fn_card(tile, x, y, w, h, title);
+    const int bw = (w - 32 - 30) / 4;
+    for (int i = 0; i < 4; i++) {
+        btns[i] = btn_new(c, 16 + i * (bw + 10), 52, bw, 52, names[i], F20, id_base + i);
+        lv_obj_set_style_bg_color(btns[i], C(values[i] == cur ? C_BTN_PR : C_BTN), 0);
+    }
+    return c;
+}
+
 static void build_set_tile(lv_obj_t *tile)
 {
     const int W1 = SCR_W - 40 - 276 - 12;            /* 左边一列的宽度 */
     const int x1 = 20, x2 = SCR_W - 20 - 276;
-    for (int i = 0; i < 4; i++) g_set_scr_btn[i] = NULL;
+    static const char *const SCR_NAME[4] = { "常亮", "30 秒", "1 分钟", "5 分钟" };
+    static const char *const BRI_NAME[4] = { "最亮", "亮", "标准", "较暗" };
 
     /* 息屏时间 */
-    lv_obj_t *c = fn_card(tile, x1, 6, W1, 200, "息屏时间");
-    static const char *const SCR_NAME[4] = { "常亮", "30 秒", "1 分钟", "5 分钟" };
-    const int bw = (W1 - 32 - 30) / 4;
-    for (int i = 0; i < 4; i++) {
-        g_set_scr_btn[i] = btn_new(c, 16 + i * (bw + 10), 52, bw, 52, SCR_NAME[i], F20, BTN_SCR_BASE + i);
-        lv_obj_set_style_bg_color(g_set_scr_btn[i], C(g_scr_sec == SCR_SECS[i] ? C_BTN_PR : C_BTN), 0);   /* 高亮当前选中的 */
-    }
+    lv_obj_t *c = set_card_4(tile, x1, 6, W1, 200, "息屏时间", SCR_NAME, SCR_SECS, g_scr_sec, g_set_scr_btn, BTN_SCR_BASE);
     label_new(c, 16, 122, W1 - 32, F16, C_DIM, LV_TEXT_ALIGN_LEFT,
               "超过设定的时间没有操作，屏幕会自动关闭。\n屏幕关闭后，点一下屏幕或者按任意键就能点亮。\n小智开始对话时，屏幕也会自动点亮。");
 
@@ -2281,46 +2394,16 @@ static void build_set_tile(lv_obj_t *tile)
     btn_new(c, 16, 52, 244, 52, "立即息屏", F20, BTN_SCR_OFF_NOW);
     label_new(c, 16, 122, 244, F16, C_DIM, LV_TEXT_ALIGN_LEFT, "按下后屏幕马上关闭。\n点亮屏幕后回到这一页。");
 
-    /* 原厂设置 */
-    c = fn_card(tile, x1, 218, W1, 200, "原厂设置");
-    btn_new(c, 16, 52, 244, 52, "打开原厂设置", F20, BTN_STOCK_SETTING);
+    /* 屏幕亮度。没有选过时把"标准"显示为当前档位，这时不去改动系统的亮度 */
+    c = set_card_4(tile, x1, 218, W1, 200, "屏幕亮度", BRI_NAME, BRIGHT_VALS, g_bright ? g_bright : 400,
+                   g_set_bri_btn, BTN_BRI_BASE);
     label_new(c, 16, 122, W1 - 32, F16, C_DIM, LV_TEXT_ALIGN_LEFT,
-              "打开设备自带的设置界面，在里面可以调整原厂的各项设置。\n退出原厂设置后，会自动回到本界面。");
+              "四档亮度可选，选好之后会保存下来，重启后仍然有效。\n没有选过时，亮度由系统自己决定。");
 
-    /* 全部关灯 */
-    c = fn_card(tile, x2, 218, 276, 200, "灯光");
-    if (xz_conf(XC_HA_HOST)[0]) {
-        btn_new(c, 16, 52, 244, 52, "全部关灯", F20, BTN_LIGHTS_OFF);
-        label_new(c, 16, 122, 244, F16, C_DIM, LV_TEXT_ALIGN_LEFT, "关闭 Home Assistant 里\n所有的灯。按下后会先确认。");
-    } else {
-        label_new(c, 16, 60, 244, F16, C_DIM, LV_TEXT_ALIGN_LEFT, "要使用这个功能，\n需要先配置 Home Assistant。");
-    }
-}
-
-/* 设置页每半秒检查一次：主要是看"全部关灯"有没有结果 */
-static void timer_set(lv_timer_t *t)
-{
-    LV_UNUSED(t);
-    int n = 0;
-    int r = ha_lights_off_result(&n);
-    if (r && !g_lo_shown) {
-        g_lo_shown = 1;
-        printf("[lights off] result=%d count=%d%s\n", r, n, g_lo_dry ? " (dry run)" : "");
-        char b[64];
-        if (r > 0 && g_lo_dry) snprintf(b, sizeof(b), "测试：找到 %d 个灯，没有关闭", n);
-        else if (r > 0) snprintf(b, sizeof(b), "已关闭 %d 个灯", n);
-        else snprintf(b, sizeof(b), "关闭失败：没有连上 Home Assistant");
-        toast_show(b);
-    }
-}
-
-/* 调试：XZ_LO=1 启动 3 秒后显示确认框；XZ_LO=2 只查出灯的数量并显示，不真的关灯 */
-static void dbg_lo_timer(lv_timer_t *t)
-{
-    lv_timer_del(t);
-    int m = atoi(getenv("XZ_LO"));
-    if (m == 1) cfm_show(1);
-    else if (m == 2) { g_lo_dry = 1; g_lo_shown = 0; ha_lights_off_request(1); }
+    /* 原厂设置 */
+    c = fn_card(tile, x2, 218, 276, 200, "原厂设置");
+    btn_new(c, 16, 52, 244, 52, "打开原厂设置", F20, BTN_STOCK_SETTING);
+    label_new(c, 16, 122, 244, F16, C_DIM, LV_TEXT_ALIGN_LEFT, "打开设备自带的设置界面。\n退出后自动回到本界面。");
 }
 
 /* 调试：XZ_STOCK=1 启动 3 秒后打开原厂设置；XZ_SCRNOW=1 启动 1 秒后息屏（配合 XZ_KEY 验证按键能点亮屏幕） */
@@ -3118,29 +3201,6 @@ static void build_static(void)
     box_new(g_volpop, 16, 44, VOLPOP_TRACK_W, 16, C_BTN, 8);           /* 槽 */
     g_volpop_bar = box_new(g_volpop, 16, 44, VOLPOP_TRACK_W, 16, C_ACCENT, 8);  /* 填充 */
     lv_obj_add_flag(g_volpop, LV_OBJ_FLAG_HIDDEN);
-
-    /* 确认框（"全部关灯"之前用）：盖住顶栏以下的整个区域，挡住对下面控件的点击 */
-    g_cfm = box_new(g_scr, 0, TOP_H, SCR_W, SCR_H - TOP_H, C_BG, 0);
-    lv_obj_set_style_bg_opa(g_cfm, LV_OPA_90, 0);
-    lv_obj_add_flag(g_cfm, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t *cb = box_new(g_cfm, 150, 112, 500, 170, C_PANEL, 14);
-    lv_obj_set_style_border_width(cb, 1, 0);
-    lv_obj_set_style_border_color(cb, C(C_BORDER), 0);
-    lv_obj_set_style_border_opa(cb, LV_OPA_COVER, 0);
-    label_new(cb, 24, 24, 452, F26, C_TEXT, LV_TEXT_ALIGN_CENTER, "要关闭所有的灯吗？");
-    lv_obj_t *ok = btn_new(cb, 28, 96, 210, 52, "关闭", F22, BTN_CFM_OK);
-    lv_obj_set_style_bg_color(ok, C(0x6E2A2A), 0);
-    btn_new(cb, 262, 96, 210, 52, "取消", F22, BTN_CFM_CANCEL);
-    lv_obj_add_flag(g_cfm, LV_OBJ_FLAG_HIDDEN);
-
-    /* 提示条：操作的结果在这里显示 3 秒 */
-    g_toast = box_new(g_scr, 200, SCR_H - 150, 400, 60, C_PANEL, 12);
-    lv_obj_set_style_border_width(g_toast, 1, 0);
-    lv_obj_set_style_border_color(g_toast, C(C_BORDER), 0);
-    lv_obj_set_style_border_opa(g_toast, LV_OPA_COVER, 0);
-    lv_obj_t *tl = label_new(g_toast, 12, 0, 376, F20, C_TEXT, LV_TEXT_ALIGN_CENTER, "");
-    lv_obj_center(tl);
-    lv_obj_add_flag(g_toast, LV_OBJ_FLAG_HIDDEN);
     printf("  top bar ok\n");
 }
 
@@ -3223,7 +3283,6 @@ int main(void)
     lv_timer_create(timer_sysinfo, 5000, NULL);
     lv_timer_create(timer_pc, 3000, NULL);      /* 电脑信息定时刷新 */
     lv_timer_create(timer_fn, 1000, NULL);      /* 飞牛信息每秒刷新（走势图每秒进一个点） */
-    lv_timer_create(timer_set, 500, NULL);      /* 设置页：检查"全部关灯"的结果 */
     printf("timers ok\n");
     /* 麦克风输入模式设 i2s（板载麦走 i2s；默认 hdmi 会让语音唤醒收不到声音） */
     system("tinymix \"audio input mode switch\" i2s >/dev/null 2>&1");
@@ -3296,7 +3355,6 @@ int main(void)
     if (getenv("XZ_KEY")) lv_timer_create(dbg_key_timer, 3000, NULL);   /* 调试：3 秒后模拟按一次键 */
     if (getenv("XZ_STOCK")) lv_timer_create(dbg_stock_timer, 3000, NULL);   /* 调试：打开原厂设置 */
     if (getenv("XZ_SCRNOW")) lv_timer_create(dbg_scr_timer, 1000, NULL);     /* 调试：息屏 */
-    if (getenv("XZ_LO")) lv_timer_create(dbg_lo_timer, 3000, NULL);          /* 调试：全部关灯的确认框或查询测试 */
 
     uint32_t last_tick = now_ms(), last_log = 0, last_report = last_tick;
     for (;;) {
