@@ -4,13 +4,22 @@
 # 所以把 xzui 自启放这里：等 30 秒 launcher/PVR 显示栈稳定后再起，避开开机抢屏。
 # 不做删文件回退逻辑（避免误删 sair/xwebd），只负责把界面拉起来。
 #
-# 自启条件：xzui 存在 且 未在运行。延时 30s（本机 PVR/launcher 初始化较慢）。
+# 界面 xzui：等 30 秒再启动（避开开机时原厂系统初始化屏幕的阶段）。之后 xzui 如果退出了（程序出错，或者被手动结束），等 3 秒再重新启动，
+# 最多重新启动 10 次，免得程序一启动就退出时无休止地重复。
+# 存在文件 /var/upgrade/xzui_hold 时不重新启动（调试期间手动启动 xzui 用）。
 (
   sleep 30
-  if [ -x /var/upgrade/xzui ] && [ -z "$(pidof xzui)" ]; then
-    cd /var/upgrade && /var/upgrade/xzui >/tmp/xzui.out 2>&1 &
-    echo "xzui autostart @ $(cut -d. -f1 /proc/uptime)s" > /tmp/xzui_autostart.log
-  fi
+  tries=0
+  while [ $tries -lt 10 ]; do
+    if [ -x /var/upgrade/xzui ] && [ ! -f /var/upgrade/xzui_hold ]; then
+      tries=$((tries + 1))
+      echo "xzui start #$tries @ $(cut -d. -f1 /proc/uptime)s" > /tmp/xzui_autostart.log
+      cd /var/upgrade && /var/upgrade/xzui >>/tmp/xzui.out 2>&1
+      sleep 3
+    else
+      sleep 5
+    fi
+  done
 ) &
 
 # 语音唤醒：小智的本地唤醒引擎启动时要读 /tmp/saveprofile.txt（授权文件）。

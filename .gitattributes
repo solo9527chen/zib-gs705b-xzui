@@ -7,3 +7,4 @@
 *.example text eol=lf
 prebuilt/* binary
 docs/images/*.png binary
+device/manager text eol=lf

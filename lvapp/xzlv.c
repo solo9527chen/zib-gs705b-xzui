@@ -6,12 +6,18 @@
  * 字体：设备自带 /usr/local/resource/gb2312.ttf，用 stb_truetype 实时光栅化 + 字形缓存，
  *       接到 LVGL 的字体回调上，所以不用生成字库文件，任意字号都能显示中文。
  * HA  ：xz_ha.c 在后台线程轮询 Home Assistant；界面只负责显示和下发控制。
- * 对话：小智的对话界面用原厂的，xzui 不自己画。小智对话期间 xzui 让出屏幕（见"让屏"一节）。
+ * 对话：原厂桌面被替身程序顶替时，对话界面由 xzui 自己绘制（见"对话"一节）；
+ *       原厂桌面还在运行时，小智对话期间 xzui 让出屏幕（见"让屏"一节）。
+ * 设置：Wi-Fi、呼吸灯、大音量模式等由 xzui 按原厂接口库的格式给原厂服务发消息来完成（见"原厂服务调用"一节）。
  */
 #include <errno.h>
 #include <dirent.h>
 #include <mqueue.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <sys/types.h>
+#include <sys/reboot.h>
+#include <sys/statfs.h>
 #include <ucontext.h>
 #include <fcntl.h>
 #include <linux/fb.h>
@@ -49,20 +55,25 @@
 #define HA_PER_PAGE 6
 #define HA_PAGE_MAX 7         /* 智能家居最多 7 页（DEV_MAX / 6） */
 
-/* 配色 */
-#define C_BG      0x0D1117
-#define C_PANEL   0x161B22
-#define C_BORDER  0x30363D
-#define C_TEXT    0xE6EDF3
-#define C_DIM     0x8B949E
-#define C_ACCENT  0x58A6FF
-#define C_ON_BG   0x0B3A24
-#define C_ON_BD   0x3FB950
-#define C_WARN    0xF85149
-#define C_AMBER   0xD4A72C    /* 警示色：占用率偏高但还不危险 */
+/* 配色：纯黑的背景加几团冷色光晕，卡片是淡淡的透明玻璃，文字以白色和灰色为主。
+   绿色只表示"开启"，红色只表示危险或出错，橙黄色表示偏高；青色只用在对话页的眼睛和"我说的话"上。
+   C_PANEL 和 C_ON_BG 是两种"玻璃卡片"的底色，由 obj_set_bg 解释成半透明的填充，见它的说明。 */
+#define C_BG      0x000000   /* 背景：纯黑 */
+#define C_PANEL   0x14151A   /* 卡片：一层很淡的白色玻璃 */
+#define C_BORDER  0x3A3A3C   /* 细边线：白色叠在深色上约 22% */
+#define C_TEXT    0xF2F2F7   /* 主要文字 */
+#define C_DIM     0x9898A0   /* 次要文字 */
+#define C_ACCENT  0xDCE4EC   /* 数值、圆环的读数段、页码圆点：接近白色 */
+#define C_ON_BG   0x0B3A24   /* 开启状态的卡片：淡绿色玻璃 */
+#define C_ON_BD   0x30D158   /* 开启、正常：绿色 */
+#define C_WARN    0xFF453A   /* 危险、出错：红色 */
+#define C_AMBER   0xFFB340   /* 警示色：占用率偏高但还不危险 */
 #define C_BLACK   0x000000
-#define C_BTN     0x263040
-#define C_BTN_PR  0x3B82F6
+#define C_BTN     0x232326   /* 没有选中的按钮、开关的轨道 */
+#define C_BTN_PR  0x636366   /* 选中的按钮、按下去的时候 */
+#define C_GLASS   0x0E0E12   /* 浮在内容上面的玻璃层（音量条、控制面板、对话框）：很深的半透明底 */
+#define C_GLASS_BD 0x48484A  /* 玻璃层和选中按钮的边线：白色约 28% */
+#define C_CYAN    0x64D2FF   /* 青色：只用在对话页的眼睛和"我说的话"上 */
 
 #define C(lv) lv_color_hex(lv)
 
@@ -74,6 +85,31 @@ static void bright_set(int i);          /* 设置页：设置屏幕亮度 */
 static int xz_mq_send(const char *dest, uint32_t type, const char *text);
 static void yield_begin(uint32_t delay_ungrab_ms);
 static void bright_apply(void);        /* 把屏幕亮度改成选定的档位 */
+static int launcher_is_stub(void);     /* 原厂桌面是否已被替身程序顶替 */
+static void fb_takeover(void);         /* 替身模式下：开屏并让屏幕显示第 0 个缓冲 */
+static void dlg_session(int active);   /* 对话开始或结束时切换到对话页、或者回到原来的页面 */
+static void dlg_poll_mq(void);         /* 读取替身程序转交来的消息 */
+static void dlg_log_line(char *ln);    /* 从小智的日志里取"我说的话" */
+static void sheet_close(void);         /* 关闭二级界面（Wi-Fi 列表、关于本机）和密码键盘、确认框 */
+static void wf_sheet_open(void);       /* 打开 Wi-Fi 列表 */
+static void about_sheet_open(void);    /* 打开"关于本机" */
+static void kb_key(int i);             /* 密码键盘：按下了第 i 个键 */
+static void kb_render(void);           /* 密码键盘：按当前的输入和大小写状态重画 */
+static void cfm_open(int kind, int arg);   /* 打开确认框：kind 1 恢复原厂界面，2 忘记列表里第 arg 个网络 */
+static void cfm_close(void);           /* 关闭确认框 */
+static void cfm_yes(void);             /* 确认框里点了"确定" */
+static void kb_close(void);            /* 关闭密码键盘 */
+static void wf_scan_start(void);       /* 让后台线程扫描一次 */
+static void wf_row_click(int i);       /* 点了 Wi-Fi 列表里的第 i 个网络 */
+static void loud_set(int on);          /* 设置大音量模式 */
+static void led_set(int on);           /* 设置呼吸灯 */
+static void settings_refresh(void);    /* 设置页和 Wi-Fi 列表：把后台线程拿到的数据显示出来 */
+static void tv_loop_check(void);       /* 循环翻页：拖出第一页或最后一页的边界后跳到另一头 */
+#define WF_MAX 16                      /* Wi-Fi 列表里最多放多少个网络 */
+static lv_obj_t *g_sheet, *g_kb, *g_cfm;   /* 二级界面、密码键盘、确认框；没有打开时为空 */
+static int g_kb_show;                  /* 密码键盘：1 表示把密码显示成文字，否则显示成星号 */
+static void dlg_set_state(const char *st);   /* 更新对话页上的状态文字 */
+static void dlg_wait_start(void);      /* 按了对话键：先切到对话页，等小智开始对话 */
 static lv_obj_t *g_ha_empty;      /* 没有设备时智能家居页上的提示 */
 static void vol_set(int v);
 static void vol_step(int delta);
@@ -84,6 +120,7 @@ static void handle_wake_key(void);   /* 顶部的独立对话键（按键码 167
 static lv_obj_t *fn_card(lv_obj_t *parent, int x, int y, int w, int h, const char *title);  /* 通用卡（飞牛/电脑页共用） */
 static lv_obj_t *fn_arc(lv_obj_t *parent, int x, int y, int size, lv_obj_t **lbl_out, const char *txt);
 static int g_vol = 0;             /* 系统音量 0-40（见"音量"一节）；按下音量键时会先读取当前的值 */
+static int g_stub;                /* 1：原厂桌面已被替身程序顶替（见"替身模式"一节） */
 
 /* ================= 显示：后台缓冲 + 旋转拷贝 ================= */
 static int g_fb_fd = -1;
@@ -375,6 +412,7 @@ static int g_kfd = -1;   /* event0：实体按键（电源/音量等） */
 static int g_wakeup_fd = -1;  /* 只写打开 event2，用于定时喂活重置屏保计时器 */
 static int s_tid = -1, s_x, s_y, s_fresh;    /* 解析 evdev 事件用 */
 static int t_down, t_x, t_y;                 /* 给 LVGL 的状态 */
+static int g_drag_x0, g_drag_y0, g_drag_page;   /* 这次按下时的位置和所在的页，用来判断手指往哪个方向拖（循环翻页用） */
 
 /* 原厂 BACKLIGHT_DURATION=30 秒到点会 /etc/backlight.sh close 关背光 → 进屏保/休眠，
    此时 launcher 播休眠动画与 xzui 抢屏 → 闪屏（2026-12-10 实测："屏幕休眠后就会闪"）。
@@ -406,6 +444,8 @@ static int g_grabbed;   /* xzui 是否已 EVIOCGRAB event2 */
 static int g_screen_off;                 /* 1：背光被 xzui 关掉了 */
 static int g_scr_sec;                    /* 息屏时间（秒），0 表示常亮 */
 static int g_bright;                     /* 屏幕亮度的目标值；0 表示没有选过，这时不去改动系统的亮度 */
+static int g_loud;                       /* 大音量模式是否打开（见"设置"一节） */
+static int g_led;                        /* 呼吸灯是否打开 */
 static uint32_t g_act_ms;                /* 最近一次操作的时间 */
 
 static void screen_backlight(int on)
@@ -442,6 +482,8 @@ static void prefs_load(void)
 {
     g_scr_sec = 0;
     g_bright = 0;
+    g_loud = 0;
+    g_led = 0;
     FILE *f = fopen(PREFS_PATH, "r");
     char ln[64];
     int v;
@@ -449,6 +491,8 @@ static void prefs_load(void)
     while (fgets(ln, sizeof(ln), f)) {
         if (sscanf(ln, "screen_off=%d", &v) == 1 && v >= 0 && v <= 3600) g_scr_sec = v;
         else if (sscanf(ln, "brightness=%d", &v) == 1 && v >= 0 && v <= 900) g_bright = v;
+        else if (sscanf(ln, "loud=%d", &v) == 1) g_loud = v != 0;
+        else if (sscanf(ln, "led=%d", &v) == 1) g_led = v != 0;
     }
     fclose(f);
 }
@@ -460,7 +504,7 @@ static void prefs_save(void)
     snprintf(tmp, sizeof(tmp), "%s.tmp", PREFS_PATH);
     FILE *f = fopen(tmp, "w");
     if (!f) { printf("prefs: cannot write %s\n", tmp); return; }
-    fprintf(f, "screen_off=%d\nbrightness=%d\n", g_scr_sec, g_bright);
+    fprintf(f, "screen_off=%d\nbrightness=%d\nloud=%d\nled=%d\n", g_scr_sec, g_bright, g_loud, g_led);
     fclose(f);
     if (rename(tmp, PREFS_PATH) != 0) printf("prefs: rename failed errno=%d\n", errno);
     sync();
@@ -540,6 +584,7 @@ static uint32_t g_stock_seen_ms;         /* 最近一次看到它还在运行的
 static void stock_setting_open(void)
 {
     if (g_yield) return;
+    if (g_stub) return;                    /* 替身模式下原厂的设置界面不能再运行 */
     g_stock = 1;
     g_stock_seen_ms = 0;
     yield_begin(0);
@@ -698,6 +743,104 @@ static pid_t launcher_pid(void)
     return g_mod_lpid;
 }
 
+/* ================= 替身模式 =================
+ * /var/upgrade/xzstub 是一个顶替原厂桌面的替身程序（开机时由包装脚本挂载到 /usr/bin/launcher 的位置）。
+ * 替身模式下原厂桌面不再运行，屏幕完全由 xzui 负责：
+ *   不再需要占位模块，也不需要在对话时让屏；对话界面由 xzui 自己绘制（见"对话"一节）；
+ *   开屏要由 xzui 自己来做（只往帧缓存写数据，屏幕不会更新）。
+ * 判断办法：launcher 进程运行的程序和 /var/upgrade/xzstub 是不是同一个文件（比较设备号和 inode）。 */
+#define XZSTUB_FILE "/var/upgrade/xzstub"
+
+static int launcher_is_stub(void)
+{
+    pid_t pid = launcher_pid();
+    char p[48];
+    struct stat a, b;
+    if (pid <= 0) return 0;
+    snprintf(p, sizeof(p), "/proc/%d/exe", (int)pid);
+    if (stat(p, &a) != 0 || stat(XZSTUB_FILE, &b) != 0) return 0;
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+/* 替身模式下接管屏幕，让屏幕显示帧缓存（xzui 画在第 0 个缓冲里）。
+ * 开机画面是启动程序放在另一块内存里显示的。原厂桌面运行时，它每一帧都在两个缓冲之间切换，
+ * 帧缓存驱动就是在"切换缓冲"时放弃开机画面的（2026-12-20 从设备内核的 owl_fb_pan_display 读到的逻辑）：
+ *   每次切换到一个不同的缓冲，驱动先看内核的全局变量 memory_free_skip_frames：
+ *   它大于 0 就减 1，减完还大于 0 就先不释放；减到 0 时才释放开机画面，
+ *   并在内核日志里打印 "Freeing fb_logo memory"。
+ * 这个变量是内核里多个模块共用的，开机时的值每次都不一样（实测从几次到六十次左右）。
+ * 所以这里反复切换缓冲，直到内核日志里出现这条记录为止，最多切换 FB_TAKEOVER_TRIES 轮。
+ * 原厂桌面运行时不能这样做（它会和原厂桌面互相争抢），所以只在替身模式下调用 */
+#define FB_TAKEOVER_TRIES 150     /* 最多切换多少轮（每轮切换两次） */
+#define FB_TAKEOVER_GAP_US 5000   /* 每轮之后稍等一会儿，把处理器让给别的程序 */
+#define FB_TAKEOVER_FALLBACK 40   /* 读不到内核日志时，固定切换这么多轮 */
+
+/* 开机画面是否已经被放弃。
+   驱动放弃开机画面时，会把内核变量 fb_logo_base 后面第 8 个字节设为 1。
+   这里按名字在 /proc/kallsyms 里找到 fb_logo_base 的地址，再用 /dev/mem 读出这个标志。
+   返回 1 表示已经放弃，0 表示还没有，-1 表示读不到（找不到符号，或者打不开 /dev/mem） */
+#define KERNEL_BASE 0xc0000000u       /* 内核虚拟地址减去它就是物理地址 */
+static int logo_freed(void)
+{
+    static unsigned long addr;
+    if (!addr) {
+        FILE *f = fopen("/proc/kallsyms", "r");
+        if (!f) return -1;
+        char ln[256], name[256];
+        while (fgets(ln, sizeof(ln), f)) {
+            if (sscanf(ln, "%lx %*c %255s", &addr, name) == 2 && !strcmp(name, "fb_logo_base")) break;
+            addr = 0;
+        }
+        fclose(f);
+        if (!addr) return -1;
+    }
+    unsigned char flag = 0;
+    int fd = open("/dev/mem", O_RDONLY | O_SYNC);
+    if (fd < 0) return -1;
+    ssize_t n = pread(fd, &flag, 1, (off_t)(addr - KERNEL_BASE + 8));
+    close(fd);
+    return n == 1 ? flag : -1;
+}
+
+static void fb_takeover(void)
+{
+    struct fb_var_screeninfo v;
+    int r1 = ioctl(g_fb_fd, 0x4611, 0);                /* 开屏（FBIOBLANK，0 表示点亮） */
+    int rounds = 0, freed = logo_freed();
+    if (freed != 1 && ioctl(g_fb_fd, FBIOGET_VSCREENINFO, &v) == 0) {
+        size_t page = (size_t)g_fb_line * SCR_W;          /* 一个缓冲的字节数：帧缓存是竖向存放的，共 800 行，每行 g_fb_line 字节 */
+        if (g_fb_vh >= 2 * SCR_W && page) {               /* 先把两个缓冲都清成黑色，切换时不会露出残缺的画面 */
+            uint16_t *t = mmap(0, page * 2, PROT_READ | PROT_WRITE, MAP_SHARED, g_fb_fd, 0);
+            if (t != MAP_FAILED) {
+                memset(t, 0, page * 2);
+                munmap(t, page * 2);
+            }
+        }
+        unsigned other = v.yoffset == 0 ? v.yres_virtual - v.yres : 0;   /* 另一个缓冲的起始行 */
+        v.xoffset = 0;
+        while (rounds < FB_TAKEOVER_TRIES) {
+            v.yoffset = other;
+            if (ioctl(g_fb_fd, FBIOPAN_DISPLAY, &v) != 0) break;        /* 显示另一个缓冲 */
+            v.yoffset = 0;
+            if (ioctl(g_fb_fd, FBIOPAN_DISPLAY, &v) != 0) break;        /* 再切回第 0 个缓冲 */
+            rounds++;
+            freed = logo_freed();
+            if (freed > 0 || (freed < 0 && rounds >= FB_TAKEOVER_FALLBACK)) break;
+            usleep(FB_TAKEOVER_GAP_US);
+        }
+    }
+    if (freed == 1) {                                   /* 让屏幕显示第 0 个缓冲（xzui 画在这个缓冲里） */
+        if (ioctl(g_fb_fd, FBIOGET_VSCREENINFO, &v) == 0 && (v.xoffset != 0 || v.yoffset != 0)) {
+            v.xoffset = 0;
+            v.yoffset = 0;
+            ioctl(g_fb_fd, FBIOPAN_DISPLAY, &v);
+        }
+    }
+    g_fb_yoff = 0;
+    g_fb_base = 0;
+    printf("stub mode: screen taken over (lcd=%d rounds=%d logo_freed=%d)\n", r1, rounds, freed);
+}
+
 /* 名为 name 的模块此刻是否正在 launcher 进程里运行（看 launcher 加载的库里有没有 /name.so） */
 static int mod_loaded(const char *name)
 {
@@ -724,7 +867,7 @@ static int mod_active(void)
 /* 确保占位模块在运行：不在就发一次请求（调用方保证现在没在对话中） */
 static void mod_ensure(void)
 {
-    if (!g_mod_on || g_yield) return;
+    if (g_stub || !g_mod_on || g_yield) return;    /* 替身模式下原厂桌面不运行，不需要占位模块 */
     uint32_t now = now_ms();
     if (mod_active()) {
         if (!g_mod_since) g_mod_since = now;
@@ -755,7 +898,7 @@ static void mod_request(void)
  * 原厂对话动画已经在运行时就不再请求，否则它会被重新启动一次 */
 static void mod_anim(void)
 {
-    if (!g_mod_on) return;
+    if (g_stub || !g_mod_on) return;
     if (mod_loaded("wiki")) return;
     if (xz_mq_send("manager", 0x20, XZMOD_ANIM) != 0) printf("dialog animation request failed errno=%d\n", errno);
 }
@@ -764,8 +907,9 @@ static void timer_keepalive(lv_timer_t *t)
 {
     LV_UNUSED(t);
     /* 0) 息屏：选了息屏时间后，超过这么久没有操作（并且不在对话或原厂界面里）就关掉背光 */
-    if (!g_screen_off && g_scr_sec > 0 && !g_yield && (uint32_t)(now_ms() - g_act_ms) >= (uint32_t)g_scr_sec * 1000)
-        screen_backlight(0);
+    if (!g_screen_off && g_scr_sec > 0 && !g_yield && !g_sess_active &&
+        (uint32_t)(now_ms() - g_act_ms) >= (uint32_t)g_scr_sec * 1000)
+        screen_backlight(0);                 /* 对话中不息屏（对话中 g_yield 为 1，或者处在替身模式的对话页） */
     /* 1) 保活背光：屏幕应该亮着的时候，强制保持常亮，阻止原厂的休眠/屏保。息屏期间不写 */
     if (!g_screen_off) {
         if (bl_set(BL_POWER, "0") != 0 || bl_set(BL_ONOFF, "1") != 0) {
@@ -813,6 +957,11 @@ static void handle_key(int code, int value)
             printf("[KEY] %s -> end dialog\n", home ? "HOME" : "BACK");
         }
         return;
+    }
+    /* 替身模式：对话界面是 xzui 自己画的，按键始终由 xzui 处理。对话中按主页键或返回键 = 结束对话 */
+    if (g_stub && g_sess_active && (home || back)) {
+        xz_local_post("/api/assistant/abort");
+        printf("[KEY] %s -> end dialog\n", home ? "HOME" : "BACK");
     }
     if (code == 115) vol_step(+1);            /* value 为 2 表示长按连发，音量键照常处理 */
     else if (code == 114) vol_step(-1);
@@ -911,19 +1060,43 @@ static void read_sysinfo(void)
 }
 
 /* ================= 小工具 ================= */
-/* 去掉主题自带样式（特别是阴影：阴影很耗 CPU）的空容器。bg 为 0 表示背景透明 */
+/* 设置底色。C_PANEL 和 C_ON_BG 表示"玻璃卡片"：底色是半透明的白色或绿色，能透出后面的黑色背景和光晕，
+   看起来像一块淡淡的磨砂玻璃；其余颜色照实心填满。bg 为 0 表示没有底色（透明） */
+static void obj_set_bg(lv_obj_t *o, uint32_t bg)
+{
+    if (bg == C_PANEL) {
+        lv_obj_set_style_bg_color(o, C(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(o, LV_OPA_10, 0);
+    } else if (bg == C_ON_BG) {
+        lv_obj_set_style_bg_color(o, C(C_ON_BD), 0);
+        lv_obj_set_style_bg_opa(o, LV_OPA_20, 0);
+    } else {
+        lv_obj_set_style_bg_color(o, C(bg), 0);
+        lv_obj_set_style_bg_opa(o, bg ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    }
+}
+
+/* 浮在内容上面的玻璃层（音量条、控制面板、对话框）：很深的半透明底，加一圈淡淡的白色细边线 */
+static void obj_set_glass(lv_obj_t *o)
+{
+    lv_obj_set_style_bg_color(o, C(C_GLASS), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(o, 1, 0);
+    lv_obj_set_style_border_color(o, C(C_GLASS_BD), 0);
+    lv_obj_set_style_border_opa(o, LV_OPA_60, 0);
+}
+
+static lv_obj_t *box_new(lv_obj_t *parent, int x, int y, int w, int h, uint32_t bg, int radius);
+
+
+/* 去掉主题自带样式（特别是阴影：阴影很耗 CPU）的空容器。bg 为 0 表示背景透明；C_PANEL 是玻璃卡片 */
 static lv_obj_t *box_new(lv_obj_t *parent, int x, int y, int w, int h, uint32_t bg, int radius)
 {
     lv_obj_t *o = lv_obj_create(parent);
     lv_obj_remove_style_all(o);
     lv_obj_set_pos(o, x, y);
     lv_obj_set_size(o, w, h);
-    if (bg) {
-        lv_obj_set_style_bg_color(o, C(bg), 0);
-        lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
-    } else {
-        lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
-    }
+    obj_set_bg(o, bg);
     lv_obj_set_style_radius(o, radius, 0);
     lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
     return o;
@@ -964,7 +1137,15 @@ enum {
     BTN_SCR_BASE = 200,       /* 200~203：设置页的息屏时间（常亮、30 秒、1 分钟、5 分钟） */
     BTN_BRI_BASE = 204,       /* 204~207：设置页的屏幕亮度（最亮、亮、标准、较暗） */
     BTN_SCR_OFF_NOW = 210,    /* 设置页：立即息屏 */
-    BTN_STOCK_SETTING = 211,  /* 设置页：打开原厂设置 */
+    BTN_LOUD = 223, BTN_LED,             /* 设置页：大音量模式、呼吸灯的开关 */
+    BTN_ABOUT = 225, BTN_STOCK_UI, BTN_WF_OPEN,   /* 设置页：关于本机；临时恢复原厂界面；Wi-Fi 一行 */
+    BTN_CONFIRM_NO = 228, BTN_CONFIRM_YES,   /* 确认框：取消、确定 */
+    BTN_SHEET_BACK = 300,      /* Wi-Fi 列表、关于本机：返回 */
+    BTN_WF_REFRESH = 301,      /* Wi-Fi 列表：重新扫描 */
+    BTN_WF_ROW = 310,          /* 310~325：Wi-Fi 列表里的网络（WF_MAX 个） */
+    BTN_WF_FORGET = 330,       /* 330~345：Wi-Fi 列表里的"忘记" */
+    BTN_KB_CANCEL = 350,       /* 密码键盘：取消、显示或隐藏密码 */
+    BTN_KB_SHOW, BTN_KB_BASE = 400,       /* 400~439：密码键盘的 40 个键 */
     BTN_REL_BASE = 100        /* 100 起：控制面板里设备附属的开关/按钮 */
 };
 
@@ -1135,7 +1316,7 @@ static int vol_connect(void)
     return fd;
 }
 
-/* 读取当前的系统音量（0 到 40），失败返回 -1 */
+/* 读取当前的系统音量（0 到 40），失败返回 -1。大音量模式打开时原厂接口不做换算，这里也一样 */
 static int vol_get(void)
 {
     int fd = vol_connect();
@@ -1146,8 +1327,9 @@ static int vol_get(void)
     if (vol_wr(fd, req, sizeof(req)) == 0 && vol_rd(fd, rep, 16) == 0 && rep[0] == 1 && rep[3] == 4 &&
         vol_rd(fd, rep + 4, 4) == 0) {
         v = (int)(int32_t)rep[4];
-        for (int i = 0; i < 11; i++)
-            if (v >= VOL_REF[i][0] && v <= VOL_REF[i][1]) { v = VOL_REF[i][2]; break; }
+        if (!g_loud)
+            for (int i = 0; i < 11; i++)
+                if (v >= VOL_REF[i][0] && v <= VOL_REF[i][1]) { v = VOL_REF[i][2]; break; }
     }
     close(fd);
     return v;
@@ -1156,8 +1338,9 @@ static int vol_get(void)
 /* 把系统音量 v（0 到 40）发给 msg_server，成功返回 0 */
 static int vol_send(int v)
 {
-    for (int i = 0; i < 11; i++)
-        if (v >= VOL_MAP[i][0] && v <= VOL_MAP[i][1]) { v = VOL_MAP[i][2]; break; }
+    if (!g_loud)
+        for (int i = 0; i < 11; i++)
+            if (v >= VOL_MAP[i][0] && v <= VOL_MAP[i][1]) { v = VOL_MAP[i][2]; break; }
     int fd = vol_connect();
     if (fd < 0) return -1;
     uint32_t req[5] = { 0x456, 0, 0, 4, (uint32_t)v };
@@ -1211,7 +1394,7 @@ static ha_tab_t g_tab;
 static int g_n, g_page = 0;          /* 当前在第几页（从 0 开始） */
 /* 页面的种类和顺序。智能家居总在第一页，设置总在最后一页；飞牛信息、电脑信息只在配置了地址时才出现
    （见 xz_conf_load）。g_pk[i] 是第 i 页的种类，g_npages 是页面总数 */
-enum { PK_HA, PK_FN, PK_PC, PK_SET, PK_N };
+enum { PK_HA, PK_FN, PK_PC, PK_DLG, PK_SET, PK_N };
 static int g_pk[PK_N] = { PK_HA, PK_FN, PK_PC, PK_SET };
 static int g_npages = PK_N;
 static int page_kind(void)
@@ -1225,7 +1408,7 @@ static int page_of(int kind)
 }
 static const char *page_title(int kind)
 {
-    static const char *const T[PK_N] = { "智能家居", "飞牛信息", "电脑信息", "设置" };
+    static const char *const T[PK_N] = { "智能家居", "飞牛信息", "电脑信息", "对话", "设置" };
     return T[kind];
 }
 
@@ -1322,6 +1505,7 @@ static void on_state(int active)
 {
     if (active == g_sess_active) return;
     g_sess_active = active;
+    if (g_stub) { dlg_session(active); return; }   /* 替身模式：对话界面由 xzui 自己绘制，不让屏 */
     if (active) {                           /* 原厂 launcher 已经在画它的对话界面，马上停笔 */
         g_self_wake = 0;                    /* 对话真的开始了，按正常的时机等待 */
         yield_begin(0);
@@ -1331,6 +1515,8 @@ static void on_state(int active)
 
 static void log_line(char *ln)
 {
+    /* 替身模式：对话状态读的是小智的状态文件（见 poll_state），日志里只取"我说的话" */
+    if (g_stub) { dlg_log_line(ln); return; }
     if (!strstr(ln, "[STATE]")) return;
     /* 小智的状态行：Connecting / Listening / Speaking 算在对话，Idle 算空闲 */
     if (strstr(ln, "Idle")) on_state(0);
@@ -1351,6 +1537,7 @@ static void poll_log(void)
         if ((size_t)(end - g_log_off) < want) want = (size_t)(end - g_log_off);
         size_t got = fread(buf, 1, want, lf);
         buf[got] = 0;
+        for (size_t i = 0; i < got; i++) if (buf[i] == '\0') buf[i] = '\n';   /* 日志里偶尔混进空字节，当成换行处理 */
         /* 只处理完整的行；最后一行还没写完的留到下次 */
         char *last_nl = NULL;
         for (size_t i = got; i > 0; i--)
@@ -1368,6 +1555,38 @@ static void poll_log(void)
         }
     }
     fclose(lf);
+}
+
+/* 替身模式：读小智的状态文件（每次状态变化时小智都会重写它）。
+   这个函数调用得很频繁，这里限制每 100 毫秒读一次 */
+static void poll_state(void)
+{
+    static uint32_t last;
+    static char last_state[24];
+    uint32_t now = now_ms();
+    if (!g_stub || now - last < 100) return;
+    last = now;
+    char buf[128];
+    int fd = open("/tmp/sair_state.json", O_RDONLY);
+    if (fd < 0) return;
+    int n = (int)read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    static const char key[] = "\"state\":\"";
+    const char *s = strstr(buf, key);
+    if (!s) return;
+    s += sizeof(key) - 1;
+    char st[24];
+    int i = 0;
+    while (s[i] && s[i] != '"' && i < (int)sizeof(st) - 1) { st[i] = s[i]; i++; }
+    st[i] = '\0';
+    if (!i || strcmp(st, last_state) == 0) return;
+    snprintf(last_state, sizeof(last_state), "%s", st);
+    dlg_set_state(st);
+    /* Connecting / Listening / Speaking 算在对话中，其余状态（Idle、Starting、Activating、Cleaning）算空闲 */
+    int active = !strcmp(st, "Connecting") || !strcmp(st, "Listening") || !strcmp(st, "Speaking");
+    on_state(active);
 }
 
 /* ---------- 顶栏 / 底栏 ---------- */
@@ -1402,6 +1621,17 @@ static void header_update(void)
  * 没启用占位模块时，改为写命令文件唤醒（小智要 1 秒多后才看到，慢一些）。 */
 static void handle_wake_key(void)
 {
+    if (g_stub) {                           /* 替身模式：没有原厂对话界面。空闲时直接让小智开始对话，并先切到对话页；
+                                               对话中再按一次 = 结束对话 */
+        if (g_sess_active) {
+            xz_local_post("/api/assistant/abort");
+            printf("[KEY] WAKE -> end dialog\n");
+        } else {
+            dlg_wait_start();
+            wake_by_cmd_file();
+        }
+        return;
+    }
     g_self_wake = 1;
     yield_begin(200);
     if (g_mod_on && xz_mq_send("manager", 0x20, XZMOD_ANIM) == 0) return;
@@ -1414,6 +1644,7 @@ static void handle_wake_key(void)
  * 对话中按下 = 结束对话并回到 xzui（在 handle_key 里处理）。 */
 static void handle_home_key(void)
 {
+    sheet_close();          /* 二级界面、密码键盘、确认框都盖在页面上面，先关掉 */
     panel_close();
     fn_view_show(0);
     if (g_tv) lv_obj_set_tile_id(g_tv, 0, 0, LV_ANIM_OFF);
@@ -1425,6 +1656,9 @@ static void handle_home_key(void)
  * 没有可以退出的二级界面时不做任何事。对话中按下 = 退出对话回到 xzui（在 handle_key 里处理）。 */
 static void handle_back_key(void)
 {
+    if (g_cfm) { cfm_close(); return; }  /* 确认框在最上面 */
+    if (g_kb) { kb_close(); return; }    /* 密码键盘盖在 Wi-Fi 列表上面 */
+    if (g_sheet) { sheet_close(); return; }
     if (g_panel_dev >= 0) { panel_close(); return; }     /* 控制面板盖在任何一屏上面，先关它 */
     if (g_fn_view) fn_view_show(0);
 }
@@ -1539,6 +1773,9 @@ static void timer_cover(lv_timer_t *t)
 {
     static int tick, mod_tick;
     LV_UNUSED(t);
+    tv_loop_check();
+    if (g_stub) return;   /* 替身模式下没有原厂桌面的画面需要覆盖：不跟踪翻页，也不必每半秒整屏重画一遍
+                             （画面有变化时界面库自己会重画），空闲时能省下不少处理器时间 */
     if (g_yield) { yield_poll(); return; }   /* 让屏期间不画，只判断什么时候可以接管 */
     if (++mod_tick >= 40) { mod_tick = 0; mod_ensure(); }   /* 每 2 秒确认一次占位模块还在运行（比如原厂动画播完之后） */
     struct fb_var_screeninfo v;
@@ -1650,6 +1887,7 @@ static void panel_add_rel(lv_obj_t *p, int x0, int y0, int rows, int cols, int w
 static void panel_btn_cb(lv_event_t *e)
 {
     int id = (int)(intptr_t)lv_event_get_user_data(e);
+    if (getenv("XZ_CLICKDBG")) printf("[CLICK] id=%d\n", id);   /* 调试：环境变量 XZ_CLICKDBG，打印每次点到了什么 */
     if (id == BTN_VOL_DOWN) { vol_set(g_vol - 2); volpop_show(); return; }
     if (id == BTN_VOL_UP)   { vol_set(g_vol + 2); volpop_show(); return; }
     if (id >= BTN_FN_CARD && id < BTN_FN_CARD + 4) { fn_detail_show(id - BTN_FN_CARD); return; }
@@ -1659,7 +1897,21 @@ static void panel_btn_cb(lv_event_t *e)
     if (id >= BTN_SCR_BASE && id < BTN_SCR_BASE + 4) { scr_sec_set(id - BTN_SCR_BASE); return; }
     if (id >= BTN_BRI_BASE && id < BTN_BRI_BASE + 4) { bright_set(id - BTN_BRI_BASE); return; }
     if (id == BTN_SCR_OFF_NOW) { screen_backlight(0); return; }
-    if (id == BTN_STOCK_SETTING) { stock_setting_open(); return; }
+    if (id == BTN_LOUD) { loud_set(!g_loud); return; }
+    if (id == BTN_LED) { led_set(!g_led); return; }
+    if (id == BTN_ABOUT) { about_sheet_open(); return; }
+    if (id == BTN_WF_OPEN) { wf_sheet_open(); return; }
+    if (id == BTN_STOCK_UI) { cfm_open(1, -1); return; }
+    /* ---- 二级界面：Wi-Fi 列表、关于本机、密码键盘、确认框 ---- */
+    if (id == BTN_SHEET_BACK) { sheet_close(); return; }
+    if (id == BTN_WF_REFRESH) { wf_scan_start(); return; }
+    if (id >= BTN_WF_ROW && id < BTN_WF_ROW + WF_MAX) { wf_row_click(id - BTN_WF_ROW); return; }
+    if (id >= BTN_WF_FORGET && id < BTN_WF_FORGET + WF_MAX) { cfm_open(2, id - BTN_WF_FORGET); return; }
+    if (id == BTN_KB_CANCEL) { kb_close(); return; }
+    if (id == BTN_KB_SHOW) { if (g_kb) { g_kb_show = !g_kb_show; kb_render(); } return; }
+    if (id >= BTN_KB_BASE && id < BTN_KB_BASE + 40) { if (g_kb) kb_key(id - BTN_KB_BASE); return; }
+    if (id == BTN_CONFIRM_NO) { cfm_close(); return; }
+    if (id == BTN_CONFIRM_YES) { cfm_yes(); return; }
     if (g_panel_dev < 0 || g_panel_dev >= g_n) return;
     if (id == BTN_CLOSE) { panel_close(); return; }
 
@@ -1732,9 +1984,7 @@ static void panel_open(int idx)
     lv_obj_t *p = box_new(g_mask, (SCR_W - pw) / 2, (SCR_H - ph) / 2, pw, ph, C_PANEL, 14);
     g_panel = p;
     lv_obj_add_flag(p, LV_OBJ_FLAG_CLICKABLE);       /* 点在面板上（包括标题栏）不算"点面板外"，不会关面板 */
-    lv_obj_set_style_border_width(p, 2, 0);
-    lv_obj_set_style_border_color(p, C(C_ACCENT), 0);
-    lv_obj_set_style_border_opa(p, LV_OPA_COVER, 0);
+    obj_set_glass(p);
     label_new(p, 24, 14, 0, F26, C_TEXT, LV_TEXT_ALIGN_LEFT, d->name);
     g_p_state = label_new(p, 24, 54, pw - 110, F20, C_ACCENT, LV_TEXT_ALIGN_LEFT, "");
     btn_new(p, pw - 64, 12, 44, 36, "X", F20, BTN_CLOSE);
@@ -1836,7 +2086,7 @@ static void cards_update(void)
         uint32_t bg = (d->type != DT_READONLY && on) ? C_ON_BG : C_PANEL;
         uint32_t bd = (d->type != DT_READONLY && on) ? C_ON_BD : C_BORDER;
         if (!strcmp(st, "离线") || !strcmp(st, "不可用")) bd = C_WARN;
-        lv_obj_set_style_bg_color(c->card, C(bg), 0);
+        obj_set_bg(c->card, bg);
         lv_obj_set_style_border_color(c->card, C(bd), 0);
         uint32_t sc = on ? C_TEXT : C_DIM;
         if (!strcmp(st, "离线") || !strcmp(st, "不可用")) sc = C_WARN;
@@ -2334,9 +2584,1068 @@ static void timer_pc(lv_timer_t *t)
     pc_update();               /* 数据由 pc_worker 后台线程每 3s 拉取，主线程只渲染 */
 }
 
+/* ---------- 板块：对话 ----------
+   原厂桌面被替身程序顶替后，对话界面由这里绘制（只在替身模式下才有这一页）。
+   左边是表情：沿用原厂的圆环眼睛、两个白色高光和粉色腮红，整体缩小；右边是对话记录。
+   数据来源：
+     小智的回复   替身程序转交的消息（消息队列 /xzui_mq，见 src/xzstub/xzstub.c）
+     我说的话     小智日志里的 STT 行（见 dlg_log_line）
+     表情         替身程序转交的 M 消息
+     对话状态     /tmp/sair_state.json（见 poll_state）
+   对话开始时自动切到这一页，对话结束 3 秒后回到原来的页面。 */
+#define DLG_MAX     12                    /* 最多保留几条记录 */
+#define DLG_LEN     240                   /* 每条记录最多多少字节 */
+#define DLG_MQ      "/xzui_mq"
+#define DLG_MQ_SIZE 1200
+#define DLG_W       456                   /* 对话记录区域的宽度 */
+#define DLG_MAX_W   380                   /* 一条记录最宽多少像素，超过就换行 */
+#define DLG_BACK_MS 3000                  /* 对话结束后多久回到原来的页面 */
+#define DLG_WAIT_MS 4000                  /* 按对话键后多久小智还没开始对话，就退回原来的页面 */
+#define DLG_EOL_MS  (10u * 60u * 1000u)   /* 距离上一次对话结束超过这么久，再开始对话时清空记录 */
+static mqd_t g_dlg_mq = (mqd_t)-1;
+static int g_dlg_n;                       /* 现有几条记录 */
+static char g_dlg_text[DLG_MAX][DLG_LEN];
+static unsigned char g_dlg_ai[DLG_MAX];   /* 1 = 小智的回复，0 = 我说的话 */
+static int g_dlg_dirty;                   /* 记录有变化，需要重新显示 */
+static int g_dlg_emotion = -1;            /* 小智最新的表情编号 */
+static lv_obj_t *g_dlg_log;               /* 对话记录的容器（内容多时可以上下滚动） */
+static lv_obj_t *g_dlg_state_lbl;         /* 状态文字 */
+static int g_dlg_return = -1;             /* 对话开始前停在哪一页 */
+static uint32_t g_dlg_end_ms;             /* 最近一次对话结束的时刻 */
+static uint32_t g_dlg_back_ms;            /* 到这个时刻回到原来的页面（0 表示不用回去） */
+static uint32_t g_dlg_wait_ms;            /* 按了对话键、正在等小智开始对话的时刻（0 表示没有在等） */
+
+static void dlg_page_go(int idx)
+{
+    if (!g_tv || idx < 0 || idx >= g_npages) return;
+    lv_obj_set_tile_id(g_tv, idx, 0, LV_ANIM_OFF);    /* 切页后会触发 on_tile_changed，由它更新页码和顶栏 */
+}
+
+static void dlg_open_mq(void)
+{
+    struct mq_attr attr;
+    if (g_dlg_mq != (mqd_t)-1) return;
+    memset(&attr, 0, sizeof(attr));
+    attr.mq_maxmsg = 32;
+    attr.mq_msgsize = DLG_MQ_SIZE;
+    g_dlg_mq = mq_open(DLG_MQ, O_RDONLY | O_CREAT | O_NONBLOCK, 0666, &attr);
+    printf("dialog mq=%d errno=%d\n", (int)g_dlg_mq, errno);
+}
+
+/* 添加一条记录。小智的一句话是分几次逐步变长发来的：新内容和最后一条记录的开头相同，就更新最后一条 */
+static void dlg_add(int ai, const char *text)
+{
+    if (!text[0]) return;
+    if (ai && g_dlg_n > 0 && g_dlg_ai[g_dlg_n - 1]) {
+        char *last = g_dlg_text[g_dlg_n - 1];
+        if (strncmp(text, last, strlen(last)) == 0) {
+            snprintf(last, DLG_LEN, "%s", text);
+            g_dlg_dirty = 1;
+            return;
+        }
+    }
+    if (g_dlg_n >= DLG_MAX) {              /* 记录满了：去掉最早的一条 */
+        memmove(g_dlg_text[0], g_dlg_text[1], sizeof(g_dlg_text[0]) * (DLG_MAX - 1));
+        memmove(g_dlg_ai, g_dlg_ai + 1, DLG_MAX - 1);
+        g_dlg_n = DLG_MAX - 1;
+    }
+    snprintf(g_dlg_text[g_dlg_n], DLG_LEN, "%s", text);
+    g_dlg_ai[g_dlg_n] = (unsigned char)ai;
+    g_dlg_n++;
+    g_dlg_dirty = 1;
+}
+
+/* 把全部记录显示出来：小智的回复靠左，我说的话靠右，并滚动到最下面 */
+static void dlg_render(void)
+{
+    if (!g_dlg_log) return;
+    lv_obj_clean(g_dlg_log);
+    int y = 0;
+    for (int i = 0; i < g_dlg_n; i++) {
+        int ai = g_dlg_ai[i];
+        lv_obj_t *lbl = label_new(g_dlg_log, 0, y, 0, F20, C_TEXT, LV_TEXT_ALIGN_LEFT, g_dlg_text[i]);
+        lv_obj_set_style_bg_color(lbl, C(ai ? 0x1C1C22 : 0x11475C), 0);   /* 小智的话：深灰玻璃；我说的话：青色玻璃 */
+        lv_obj_set_style_bg_opa(lbl, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(lbl, 14, 0);
+        lv_obj_set_style_pad_all(lbl, 10, 0);
+        if (!ai) {                         /* 我说的话加一圈强调色的边线 */
+            lv_obj_set_style_border_color(lbl, C(C_CYAN), 0);
+            lv_obj_set_style_border_width(lbl, 1, 0);
+            lv_obj_set_style_border_opa(lbl, LV_OPA_50, 0);
+        }
+        lv_obj_update_layout(lbl);
+        int w = (int)lv_obj_get_width(lbl);
+        if (w > DLG_MAX_W) {               /* 太长：限定宽度，自动换行 */
+            lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+            lv_obj_set_width(lbl, DLG_MAX_W);
+            lv_obj_update_layout(lbl);
+            w = DLG_MAX_W;
+        }
+        int h = (int)lv_obj_get_height(lbl);
+        lv_obj_set_x(lbl, ai ? 0 : DLG_W - w);
+        y += h + 8;
+    }
+    if (y > 0) lv_obj_scroll_to_y(g_dlg_log, LV_COORD_MAX, LV_ANIM_OFF);
+}
+
+/* 读取替身程序转交来的消息 */
+static void dlg_poll_mq(void)
+{
+    if (g_dlg_mq == (mqd_t)-1) dlg_open_mq();
+    if (g_dlg_mq == (mqd_t)-1) return;
+    char buf[DLG_MQ_SIZE];
+    for (int i = 0; i < 16; i++) {
+        ssize_t n = mq_timedreceive(g_dlg_mq, buf, sizeof(buf), NULL, NULL);
+        if (n <= 0) break;                 /* 队列是空的 */
+        buf[n < (ssize_t)sizeof(buf) ? n : (ssize_t)sizeof(buf) - 1] = '\0';
+        if (buf[0] == 'T') dlg_add(1, buf + 1);
+        else if (buf[0] == 'M') g_dlg_emotion = atoi(buf + 1);
+    }
+}
+
+/* 从小智的日志里取"我说的话"。日志里的格式是：[时间][I][PROTO] STT  text='几句话' */
+static void dlg_log_line(char *ln)
+{
+    if (!strstr(ln, "STT")) return;
+    const char *a = strstr(ln, "text='");
+    if (!a) return;
+    a += 6;
+    const char *b = strrchr(a, '\'');
+    if (!b || b <= a) return;
+    char text[DLG_LEN];
+    size_t n = (size_t)(b - a);
+    if (n >= sizeof(text)) n = sizeof(text) - 1;
+    memcpy(text, a, n);
+    text[n] = '\0';
+    if (!strcmp(text, "智伴智伴")) return;         /* 用唤醒词唤醒时，识别结果就是唤醒词，不显示 */
+    dlg_add(0, text);
+}
+
+static void dlg_set_state(const char *st)
+{
+    const char *cn = st;
+    if (!strcmp(st, "Idle")) cn = "空闲";
+    else if (!strcmp(st, "Connecting")) cn = "连接中";
+    else if (!strcmp(st, "Listening")) cn = "正在聆听";
+    else if (!strcmp(st, "Speaking")) cn = "正在说话";
+    else if (!strcmp(st, "Starting") || !strcmp(st, "Activating")) cn = "启动中";
+    else if (!strcmp(st, "Cleaning")) cn = "对话结束";
+    label_set(g_dlg_state_lbl, cn);
+}
+
+/* 对话开始：切到对话页。对话结束：过一会儿回到原来的页面 */
+static void dlg_session(int active)
+{
+    uint32_t now = now_ms();
+    if (active) {
+        g_dlg_wait_ms = 0;
+        g_dlg_back_ms = 0;
+        sheet_close();                      /* 对话界面盖不住二级界面，所以先把它关掉 */
+        if (g_dlg_end_ms && now - g_dlg_end_ms > DLG_EOL_MS) {   /* 上一次对话是很久以前的：清空记录 */
+            g_dlg_n = 0;
+            g_dlg_dirty = 1;
+        }
+        if (page_kind() != PK_DLG) {
+            g_dlg_return = g_page;
+            dlg_page_go(page_of(PK_DLG));
+        }
+        if (g_screen_off) screen_backlight(1);
+    } else {
+        g_dlg_end_ms = now;
+        g_dlg_back_ms = now + DLG_BACK_MS;
+    }
+    g_act_ms = now;                        /* 对话期间不要息屏 */
+}
+
+/* 按了对话键：先切到对话页，等小智开始对话 */
+static void dlg_wait_start(void)
+{
+    sheet_close();
+    g_dlg_wait_ms = now_ms();
+    g_dlg_back_ms = 0;
+    if (page_kind() != PK_DLG) {
+        g_dlg_return = g_page;
+        dlg_page_go(page_of(PK_DLG));
+    }
+    label_set(g_dlg_state_lbl, "正在唤醒小智");
+}
+
+static void timer_dialog(lv_timer_t *t)
+{
+    LV_UNUSED(t);
+    uint32_t now = now_ms();
+    dlg_poll_mq();
+    if (g_dlg_dirty) { g_dlg_dirty = 0; dlg_render(); }
+    if (g_dlg_wait_ms && !g_sess_active && now - g_dlg_wait_ms >= DLG_WAIT_MS) {
+        /* 按了对话键，小智却没有开始对话：提示之后回到原来的页面 */
+        g_dlg_wait_ms = 0;
+        label_set(g_dlg_state_lbl, "小智没有回应");
+        g_dlg_back_ms = now + 1500;
+    }
+    if (g_dlg_back_ms && (int32_t)(now - g_dlg_back_ms) >= 0) {
+        g_dlg_back_ms = 0;
+        if (page_kind() == PK_DLG && g_dlg_return >= 0 && g_dlg_return != g_page) dlg_page_go(g_dlg_return);
+    }
+}
+
+/* 一只眼睛：粗的圆环，底部留一个缺口。高光和腮红是几个圆形和圆角矩形 */
+static void eye_new(lv_obj_t *parent, int cx, int cy, int r)
+{
+    lv_obj_t *arc = lv_arc_create(parent);
+    lv_obj_remove_style_all(arc);
+    lv_obj_set_pos(arc, cx - r, cy - r);
+    lv_obj_set_size(arc, 2 * r, 2 * r);
+    lv_arc_set_bg_angles(arc, 120, 60);
+    lv_arc_set_range(arc, 0, 100);
+    lv_arc_set_value(arc, 0);              /* 只画底色的圆环，不画表示数值的那一段 */
+    lv_obj_set_style_arc_color(arc, C(C_CYAN), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(arc, 14, LV_PART_MAIN);
+    lv_obj_set_style_arc_rounded(arc, true, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(arc, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(arc, LV_OPA_TRANSP, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(arc, 0, LV_PART_KNOB);
+    lv_obj_clear_flag(arc, LV_OBJ_FLAG_CLICKABLE);
+    box_new(parent, cx - 3, cy - 27, 30, 30, 0xFFFFFF, LV_RADIUS_CIRCLE);      /* 大的高光，偏右上 */
+    box_new(parent, cx - 19, cy + 7, 13, 13, 0xFFFFFF, LV_RADIUS_CIRCLE);      /* 小的高光，偏左下 */
+    for (int side = -1; side <= 1; side += 2) {                              /* 外侧的两条腮红 */
+        box_new(parent, cx + side * (r + 10) - 4, cy - 14, 7, 28, 0xFF375F, 4);
+        box_new(parent, cx + side * (r + 23) - 4, cy - 14, 7, 28, 0xFF375F, 4);
+    }
+}
+
+static void build_dialog_tile(lv_obj_t *tile)
+{
+    g_dlg_log = NULL;
+    g_dlg_state_lbl = NULL;
+    eye_new(tile, 96, 112, 46);
+    eye_new(tile, 226, 112, 46);
+    g_dlg_state_lbl = label_new(tile, 16, 204, 290, F20, C_TEXT, LV_TEXT_ALIGN_CENTER, "空闲");
+    label_new(tile, 16, 262, 290, F16, C_DIM, LV_TEXT_ALIGN_CENTER,
+              "说「智伴智伴」或按顶部的对话键\n开始和小智说话。\n对话时再按一次对话键结束对话。");
+    g_dlg_log = box_new(tile, 324, 4, DLG_W, SCR_H - TOP_H - BOT_H - 8, 0, 0);
+    lv_obj_add_flag(g_dlg_log, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(g_dlg_log, LV_SCROLLBAR_MODE_OFF);
+    dlg_render();
+}
+
+/* ================= 原厂服务调用 =================
+ * 设备上很多功能（Wi-Fi、呼吸灯、音量、大音量模式）是由几个常驻的原厂服务完成的，例如 wifiNetd、
+ * mqtt_custom_server、msg_server。原厂的接口库自己不做这些事，只是把参数打包后发给它们：
+ *   通过本地套接字连接 /tmp/service/<服务名>，发送 16 字节的命令头 [命令码, 是否需要回复, 0, 内容长度]，
+ *   后面跟着内容；需要回复时，对方先回一个 16 字节的头（第 4 个数是内容的长度），后面跟着内容。
+ * xzui 加载不了原厂的接口库，所以按同样的格式自己发送（"音量"一节早就这样做了）。
+ * 对方最长要 1 秒才回复（或者不回复），所以可能很慢的命令都放在后台线程里发。 */
+static pthread_mutex_t g_svc_mu = PTHREAD_MUTEX_INITIALIZER;    /* 同一个服务一次只发一条命令 */
+
+/* 给原厂服务 svc 发一条命令。成功时返回回复内容的字节数（不需要回复时是 0），失败返回 -1 */
+static int svc_call(const char *svc, uint32_t cmd, int need_reply, const void *body, int body_len,
+                    void *rep, int rep_max)
+{
+    struct sockaddr_un a;
+    char local[48];
+    uint32_t head[4], rh[4];
+    int fd, rc = -1;
+    snprintf(local, sizeof(local), "/tmp/service/%s_%d", svc, (int)getpid());   /* 本端的地址，和原厂的做法相同 */
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    pthread_mutex_lock(&g_svc_mu);
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s", local);
+    unlink(a.sun_path);
+    if (bind(fd, (struct sockaddr *)&a, (socklen_t)(strlen(a.sun_path) + 2)) != 0) goto out;
+    snprintf(a.sun_path, sizeof(a.sun_path), "/tmp/service/%s", svc);
+    if (connect(fd, (struct sockaddr *)&a, (socklen_t)(strlen(a.sun_path) + 2)) != 0) goto out;
+    head[0] = cmd;
+    head[1] = (uint32_t)(need_reply ? 1 : 0);
+    head[2] = 0;
+    head[3] = (uint32_t)body_len;
+    if (vol_wr(fd, head, sizeof(head)) != 0) goto out;
+    if (body_len > 0 && vol_wr(fd, body, body_len) != 0) goto out;
+    rc = 0;
+    if (need_reply) {
+        if (vol_rd(fd, rh, sizeof(rh)) != 0) { rc = -1; goto out; }
+        if (rh[3] > (uint32_t)rep_max) { rc = -1; goto out; }
+        if (rh[3] > 0 && vol_rd(fd, rep, (int)rh[3]) != 0) { rc = -1; goto out; }
+        rc = (int)rh[3];
+    }
+out:
+    close(fd);
+    unlink(local);
+    pthread_mutex_unlock(&g_svc_mu);
+    return rc;
+}
+
+/* ================= Wi-Fi =================
+ * 由原厂服务 wifiNetd 负责。命令码和数据的排列方式取自原厂接口库 libwifi_client.so 的反汇编。
+ * 连上一个新网络并取得地址后，wifiNetd 会自己把它保存下来，重启后自动连接，所以保存这件事不用 xzui 操心。
+ * wifiNetd 收到命令后要处理完才回复，所以命令都在后台线程 wf_worker 里发，界面线程只读它准备好的数据。 */
+#define WF_SVC "wifiNetd"
+#define WF_CMD_INFO    0x3f4    /* 当前连接的信息：回复 112 字节 */
+#define WF_CMD_SCAN    0x3f2    /* 开始扫描：内容是文字 "0" */
+#define WF_CMD_RESULTS 0x3f5    /* 取扫描结果：回复 0x904 字节（最多 32 条，每条 72 字节，最后是条数） */
+#define WF_CMD_NETS    0x3fb    /* 已保存的网络：回复 0x704 字节（最多 16 条，每条 112 字节，最后是条数） */
+#define WF_CMD_FORGET  0x3ec    /* 删除一个已保存的网络：内容是网络编号的文字 */
+#define WF_CMD_CONNECT 0x3ed    /* 连接：内容 92 字节 = 网络名 40 + 密码 40 + 认证方式 + 网络编号 + 0 */
+#define WF_SSID 40
+#define WF_SCAN_WAIT_US 3000000  /* 发出扫描命令后等多久再取结果（实测扫描不到 2 秒完成） */
+#define WF_JOIN_SECS 30          /* 连接一个网络最多等多久（秒） */
+typedef struct {
+    char ssid[WF_SSID];
+    int auth;          /* 0 开放网络，1 WEP，2 WPA/WPA2 密码，3 企业级认证 */
+    int level;         /* 信号强度（dBm，数值越大越强）；保存过但不在附近的网络为 0 */
+    int netid;         /* 保存过的网络在设备上的编号；没有保存时为 -1 */
+} wf_ap_t;
+typedef struct {
+    int netid;         /* 连接保存过的网络：它的编号（不小于 0）；连接新的网络：-1 */
+    char ssid[WF_SSID], psk[64];
+    int auth;
+} wf_req_t;
+static wf_ap_t g_wf_ap[WF_MAX];      /* 附近的网络（信号从强到弱），后面是保存过但不在附近的 */
+static int g_wf_nap;
+static wf_req_t g_wf_req;
+static char g_wf_ssid[WF_SSID], g_wf_ip[20], g_wf_target[WF_SSID];  /* 当前连接的网络名、地址；正在连接或刚连接过的网络名 */
+static int g_wf_st;                  /* wifiNetd 报告的连接状态：5 表示已经连上并取得了地址 */
+static int g_wf_netid;               /* 当前连接的网络编号，没有时为 -1 */
+static int g_wf_busy;                /* 0 空闲，1 正在扫描，2 正在连接 */
+static int g_wf_res;                 /* 最近一次连接的结果：0 还没有结果，1 连上了，2 失败，3 密码可能不对 */
+static int g_wf_gen;                 /* 上面的数据每改变一次加 1，界面发现它变了就重新读取 */
+static int g_wf_cmd;                 /* 界面交给后台线程的事：0 没有，1 扫描，2 连接（见 g_wf_req），3 删除 g_wf_req 里的网络 */
+static int g_wf_fast;                /* 1：Wi-Fi 列表正开着，要勤查当前连接 */
+static pthread_mutex_t g_wf_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int wf_get_int(const unsigned char *p) { int v; memcpy(&v, p, 4); return v; }
+static void wf_put_int(unsigned char *p, int v) { memcpy(p, &v, 4); }
+/* 从原厂服务回复的不定长字段里取一个字符串（不足的部分补 0）。不能显示的字符换成问号 */
+static void wf_get_str(char *dst, int n, const unsigned char *p)
+{
+    int i = 0;
+    while (i < n - 1 && p[i]) { dst[i] = (p[i] < 0x20 || p[i] == 0x7f) ? '?' : (char)p[i]; i++; }
+    dst[i] = '\0';
+}
+
+/* 查询当前连接的是哪个网络（仅后台线程） */
+static void wf_do_status(void)
+{
+    unsigned char b[0x70];
+    char ssid[WF_SSID], ip[20];
+    int ok = svc_call(WF_SVC, WF_CMD_INFO, 1, NULL, 0, b, sizeof(b)) == 0x70;
+    int st = ok ? wf_get_int(b + 4) : 0, netid = ok ? wf_get_int(b) : -1;
+    ssid[0] = ip[0] = '\0';
+    if (ok) { wf_get_str(ssid, sizeof(ssid), b + 0x1c); wf_get_str(ip, sizeof(ip), b + 0x5c); }
+    pthread_mutex_lock(&g_wf_mu);
+    if (strcmp(ssid, g_wf_ssid) || strcmp(ip, g_wf_ip) || st != g_wf_st || netid != g_wf_netid) g_wf_gen++;
+    snprintf(g_wf_ssid, sizeof(g_wf_ssid), "%s", ssid);
+    snprintf(g_wf_ip, sizeof(g_wf_ip), "%s", ip);
+    g_wf_st = st;
+    g_wf_netid = netid;
+    pthread_mutex_unlock(&g_wf_mu);
+}
+
+/* wifiNetd 对"开始扫描、连接、删除网络"这类命令的回复：出错时回复的第一个字节不是 0
+   （扫描成功时回复的内容是空的） */
+static int wf_ok(int r, const unsigned char *b)
+{
+    return r >= 0 && (r < 1 || b[0] == 0);
+}
+
+/* 在已保存网络的回复里找出网络名是 ssid 的那一条，返回它的编号；没有保存过时返回 -1 */
+static int wf_saved_netid(const unsigned char *n, int nnets, const char *ssid)
+{
+    for (int k = 0; k < nnets; k++) {
+        char s[WF_SSID];
+        wf_get_str(s, sizeof(s), n + k * 112 + 4);
+        if (!strcmp(s, ssid)) return wf_get_int(n + k * 112);
+    }
+    return -1;
+}
+
+/* 扫描附近的网络，并和保存过的网络合并成一张列表（仅后台线程） */
+static void wf_do_scan(void)
+{
+    static unsigned char b[0x904], n[0x704];      /* 两块回复缓冲比较大，不放在栈上 */
+    wf_ap_t ap[WF_MAX];
+    int nap = 0, nres = 0, nnets = 0;
+    pthread_mutex_lock(&g_wf_mu);
+    g_wf_busy = 1;
+    g_wf_gen++;
+    pthread_mutex_unlock(&g_wf_mu);
+    if (wf_ok(svc_call(WF_SVC, WF_CMD_SCAN, 1, "0", 1, b, 1), b)) {
+        usleep(WF_SCAN_WAIT_US);
+        if (svc_call(WF_SVC, WF_CMD_RESULTS, 1, NULL, 0, b, sizeof(b)) == 0x904) nres = wf_get_int(b + 0x900);
+    }
+    if (svc_call(WF_SVC, WF_CMD_NETS, 1, NULL, 0, n, sizeof(n)) == 0x704) nnets = wf_get_int(n + 0x700);
+    if (nres < 0) nres = 0;
+    if (nres > 32) nres = 32;
+    if (nnets < 0) nnets = 0;
+    if (nnets > 16) nnets = 16;
+    for (int j = 0; j < nres; j++) {
+        const unsigned char *r = b + j * 72;
+        char ssid[WF_SSID];
+        wf_get_str(ssid, sizeof(ssid), r);
+        int netid = wf_saved_netid(n, nnets, ssid);
+        int slot = -1;
+        if (nap < WF_MAX) slot = nap++;
+        else if (netid >= 0) {               /* 列表满了，但这个网络保存过：挤掉最后一个没保存的 */
+            for (int i = nap - 1; i >= 0; i--) if (ap[i].netid < 0) { slot = i; break; }
+        }
+        if (slot < 0) continue;
+        snprintf(ap[slot].ssid, sizeof(ap[slot].ssid), "%s", ssid);
+        ap[slot].auth = wf_get_int(r + 0x3c);
+        ap[slot].level = wf_get_int(r + 0x40);
+        ap[slot].netid = netid;
+    }
+    for (int k = 0; k < nnets; k++) {        /* 保存过但这次没有扫到的网络放在最后 */
+        char ssid[WF_SSID];
+        int found = 0;
+        wf_get_str(ssid, sizeof(ssid), n + k * 112 + 4);
+        for (int i = 0; i < nap; i++) if (!strcmp(ap[i].ssid, ssid)) { found = 1; break; }
+        if (found || nap >= WF_MAX) continue;
+        snprintf(ap[nap].ssid, sizeof(ap[nap].ssid), "%s", ssid);
+        ap[nap].auth = wf_get_int(n + k * 112 + 0x68);
+        ap[nap].level = 0;
+        ap[nap].netid = wf_get_int(n + k * 112);
+        nap++;
+    }
+    pthread_mutex_lock(&g_wf_mu);
+    memcpy(g_wf_ap, ap, sizeof(ap));
+    g_wf_nap = nap;
+    g_wf_busy = 0;
+    g_wf_gen++;
+    pthread_mutex_unlock(&g_wf_mu);
+}
+
+/* 连接一个网络，并等出结果（仅后台线程） */
+static void wf_do_connect(const wf_req_t *q)
+{
+    unsigned char b[0x70], req[92];
+    int res = 2, seen7 = 0, done = 0;
+    memset(req, 0, sizeof(req));
+    if (q->netid >= 0) {
+        wf_put_int(req + 0x54, q->netid);
+    } else {
+        snprintf((char *)req, 40, "%s", q->ssid);
+        snprintf((char *)req + 0x28, 40, "%s", q->psk);
+        wf_put_int(req + 0x50, q->auth);
+        wf_put_int(req + 0x54, -1);
+    }
+    pthread_mutex_lock(&g_wf_mu);
+    g_wf_busy = 2;
+    snprintf(g_wf_target, sizeof(g_wf_target), "%s", q->ssid);
+    g_wf_gen++;
+    pthread_mutex_unlock(&g_wf_mu);
+    if (wf_ok(svc_call(WF_SVC, WF_CMD_CONNECT, 1, req, sizeof(req), b, sizeof(b)), b)) {
+        res = 0;
+        for (int i = 0; i < WF_JOIN_SECS && !done; i++) {
+            usleep(1000000);
+            wf_do_status();
+            pthread_mutex_lock(&g_wf_mu);
+            int st = g_wf_st, ok = q->netid >= 0 ? g_wf_netid == q->netid : !strcmp(g_wf_ssid, q->ssid);
+            pthread_mutex_unlock(&g_wf_mu);
+            if (st == 5 && ok) { res = 1; done = 1; }          /* 连上并取得了地址 */
+            else if (st == 6) { res = seen7 ? 3 : 2; done = 1; }   /* 连接失败 */
+            else if (st == 7) seen7 = 1;                          /* 密码可能不对，wifiNetd 还会再试 */
+        }
+        if (!res) res = seen7 ? 3 : 2;
+    }
+    printf("wifi: connect %s -> %s\n", q->ssid, res == 1 ? "ok" : res == 3 ? "wrong password" : "failed");
+    pthread_mutex_lock(&g_wf_mu);
+    g_wf_res = res;
+    g_wf_busy = 0;
+    g_wf_gen++;
+    pthread_mutex_unlock(&g_wf_mu);
+}
+
+/* 把一件事交给后台线程 */
+static void wf_ask(int cmd, const wf_req_t *q)
+{
+    pthread_mutex_lock(&g_wf_mu);
+    if (q) g_wf_req = *q;
+    if (cmd == 2) g_wf_res = 0;
+    g_wf_cmd = cmd;
+    pthread_mutex_unlock(&g_wf_mu);
+}
+
+static void *wf_worker(void *arg)
+{
+    (void)arg;
+    int tick = 0;
+    if (getenv("XZ_WIFIDBG")) {      /* 调试：打印原厂服务回复的原始内容，用来核对数据的排列方式和扫描用的时间 */
+        static unsigned char b[0x904], n[0x704];
+        char s[WF_SSID], s2[20];
+        int r;
+        usleep(5000000);
+        r = svc_call(WF_SVC, WF_CMD_INFO, 1, NULL, 0, b, sizeof(b));
+        s[0] = s2[0] = '\0';
+        if (r == 0x70) { wf_get_str(s, sizeof(s), b + 0x1c); wf_get_str(s2, sizeof(s2), b + 0x5c); }
+        printf("[WIFIDBG] info ret=%d netid=%d status=%d ssid=%s ip=%s\n", r, r == 0x70 ? wf_get_int(b) : -1,
+               r == 0x70 ? wf_get_int(b + 4) : -1, s, s2);
+        r = svc_call(WF_SVC, WF_CMD_NETS, 1, NULL, 0, n, sizeof(n));
+        int nn = r == 0x704 ? wf_get_int(n + 0x700) : -1;
+        printf("[WIFIDBG] nets ret=%d count=%d\n", r, nn);
+        for (int k = 0; k < nn && k < 16; k++) {
+            wf_get_str(s, sizeof(s), n + k * 112 + 4);
+            printf("[WIFIDBG] net %d: netid=%d ssid=%s key_mgmt=%d\n", k, wf_get_int(n + k * 112), s,
+                   wf_get_int(n + k * 112 + 0x68));
+        }
+        r = svc_call(WF_SVC, WF_CMD_SCAN, 1, "0", 1, b, 1);
+        printf("[WIFIDBG] scan ret=%d first=%d\n", r, r == 1 ? b[0] : -1);
+        for (int i = 0; i < 16; i++) {
+            usleep(500000);
+            r = svc_call(WF_SVC, WF_CMD_RESULTS, 1, NULL, 0, b, sizeof(b));
+            s[0] = '\0';
+            if (r == 0x904) wf_get_str(s, sizeof(s), b);
+            printf("[WIFIDBG] t=%.1fs results ret=%d count=%d first=%s level=%d ch=%d\n", (i + 1) * 0.5, r,
+                   r == 0x904 ? wf_get_int(b + 0x900) : -1, s, r == 0x904 ? wf_get_int(b + 0x40) : 0,
+                   r == 0x904 ? wf_get_int(b + 0x44) : 0);
+        }
+    }
+    for (;;) {
+        int cmd;
+        wf_req_t q;
+        pthread_mutex_lock(&g_wf_mu);
+        cmd = g_wf_cmd;
+        q = g_wf_req;
+        g_wf_cmd = 0;
+        pthread_mutex_unlock(&g_wf_mu);
+        if (cmd == 1) {
+            wf_do_scan();
+        } else if (cmd == 2) {
+            wf_do_connect(&q);
+            wf_do_scan();                 /* 连接之后保存过的网络可能变了，重新取一次列表 */
+        } else if (cmd == 3) {
+            char s[12];
+            unsigned char r[4];
+            snprintf(s, sizeof(s), "%d", q.netid);
+            printf("wifi: forget %d -> %d\n", q.netid,
+                   wf_ok(svc_call(WF_SVC, WF_CMD_FORGET, 1, s, (int)strlen(s), r, sizeof(r)), r));
+            wf_do_scan();
+        } else {
+            if (++tick >= (g_wf_fast ? 2 : 10)) { tick = 0; wf_do_status(); }   /* 平时每 5 秒查一次，开着列表时每 1 秒 */
+            usleep(500000);
+        }
+    }
+    return NULL;
+}
+
+/* ---------- 开关（大音量模式、呼吸灯共用） ----------
+   界面库里的开关控件没有启用，这里用两个圆角矩形拼一个（52×30）：关着时轨道是灰色、圆点在左边；
+   打开时轨道是绿色、圆点在右边。旁边另外用文字写明"已开启"或"已关闭"。 */
+static lv_obj_t *g_set_loud_sw, *g_set_led_sw, *g_set_loud_st, *g_set_led_st;
+static lv_obj_t *g_set_wifi_val;      /* 设置页上会变的文字：当前连接的网络 */
+
+static lv_obj_t *sw_new(lv_obj_t *parent, int x, int y, int id)
+{
+    lv_obj_t *s = box_new(parent, x, y, 52, 30, C_BTN, LV_RADIUS_CIRCLE);
+    lv_obj_add_flag(s, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s, panel_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)id);
+    /* 圆点不能接收点击：普通的容器默认就是可以点击的，如果不管它，点在圆点上时点击会被圆点收走，开关就没有反应 */
+    lv_obj_clear_flag(box_new(s, 3, 3, 24, 24, C_TEXT, LV_RADIUS_CIRCLE), LV_OBJ_FLAG_CLICKABLE);
+    return s;
+}
+
+static void sw_set(lv_obj_t *s, int on)
+{
+    if (!s) return;
+    lv_obj_set_style_bg_color(s, C(on ? C_ON_BD : C_BTN), 0);
+    lv_obj_t *k = lv_obj_get_child(s, 0);
+    lv_obj_set_x(k, on ? 25 : 3);
+    lv_obj_set_style_bg_color(k, C(on ? C_BLACK : C_TEXT), 0);
+}
+
+static void sw_status(lv_obj_t *l, int on)
+{
+    if (!l) return;
+    label_set(l, on ? "已开启" : "已关闭");
+    lv_obj_set_style_text_color(l, C(on ? C_ON_BD : C_DIM), 0);
+}
+
+/* ---------- 大音量模式、呼吸灯 ---------- */
+/* 大音量模式：让 msg_server 打开(1)或关闭(0)硬件上的音量增强，命令码 0x458（原厂接口
+   sound_set_volume_enhance 发的就是它）。打开时音量不再按原厂的换算表压低，音量的数值会跟着变化。
+   msg_server 不保存这个状态，原厂的配置里也没有开机恢复它的地方，所以记在 xzui 自己的设置文件里，
+   每次 xzui 启动时按文件恢复。 */
+static void loud_set(int on)
+{
+    int v = on;
+    if (getenv("XZ_CLICKDBG")) printf("loud_set(%d), was %d\n", on, g_loud);
+    g_loud = on;
+    if (svc_call("msg_server", 0x458, 0, &v, 4, NULL, 0) != 0) printf("loud mode: msg_server did not answer\n");
+    int nv = vol_get();                   /* 换算方式变了，重新读一次音量 */
+    if (nv >= 0) g_vol = nv;
+    sw_set(g_set_loud_sw, on);
+    sw_status(g_set_loud_st, on);
+    prefs_save();
+    settings_refresh();
+}
+
+/* 呼吸灯：由原厂服务 mqtt_custom_server 控制，命令码 0x2cec（原厂接口 led_shut_down 发的就是它）。
+   原厂不保存这个开关，每次开机都是关的；这里同样记在 xzui 的设置文件里，启动时恢复。 */
+static void led_set(int on)
+{
+    int v = on;
+    g_led = on;
+    if (svc_call("mqtt_custom_server", 0x2cec, 0, &v, 4, NULL, 0) != 0) printf("led: mqtt_custom_server did not answer\n");
+    sw_set(g_set_led_sw, on);
+    sw_status(g_set_led_st, on);
+    prefs_save();
+}
+
+/* ---------- 确认框 ---------- */
+static int g_cfm_kind, g_cfm_netid;   /* 1：恢复原厂界面；2：忘记一个保存过的网络（编号 g_cfm_netid） */
+
+static void cfm_close(void)
+{
+    if (g_cfm) { lv_obj_del(g_cfm); g_cfm = NULL; }
+}
+
+/* 临时恢复原厂界面：创建停用标记后重启。下次开机时包装脚本看到这个标记，就不再用替身程序顶替原厂桌面。
+   要回到 xzui 的界面，删除 /var/upgrade/DISABLE_STUB 后重启。 */
+static void stock_ui_restore(void)
+{
+    FILE *f = fopen("/var/upgrade/DISABLE_STUB", "w");
+    if (!f) { printf("stock ui: cannot create DISABLE_STUB errno=%d\n", errno); return; }
+    fclose(f);
+    sync();
+    printf("stock ui: DISABLE_STUB created, rebooting\n");
+    touch_grab(0);
+    if (system("/sbin/reboot") != 0) { sync(); reboot(RB_AUTOBOOT); }
+}
+
+static void cfm_yes(void)
+{
+    int kind = g_cfm_kind, netid = g_cfm_netid;
+    cfm_close();
+    if (kind == 1) { stock_ui_restore(); return; }
+    if (kind == 2 && netid >= 0) {
+        wf_req_t q;
+        memset(&q, 0, sizeof(q));
+        q.netid = netid;
+        wf_ask(3, &q);
+    }
+}
+
+static void cfm_open(int kind, int arg)
+{
+    char body[160];
+    int pw = 560, ph = kind == 1 ? 300 : 240, w = (pw - 24 * 2 - 16) / 2;
+    g_cfm_netid = -1;
+    body[0] = '\0';
+    if (kind == 2) {
+        wf_ap_t a;
+        int ok;
+        pthread_mutex_lock(&g_wf_mu);
+        ok = arg >= 0 && arg < g_wf_nap && g_wf_busy != 2;
+        a = g_wf_ap[ok ? arg : 0];
+        pthread_mutex_unlock(&g_wf_mu);
+        if (!ok || a.netid < 0) return;
+        g_cfm_netid = a.netid;
+        snprintf(body, sizeof(body), "不再保存网络 \"%s\"。\n忘记之后要重新输入密码才能连接。", a.ssid);
+    } else {
+        snprintf(body, sizeof(body), "下次开机时显示设备原来的界面，\n对话改用原厂的对话界面。\n要回到现在的界面：删除文件\n/var/upgrade/DISABLE_STUB 后重启。");
+    }
+    cfm_close();
+    g_cfm_kind = kind;
+    lv_obj_t *m = box_new(lv_layer_top(), 0, 0, SCR_W, SCR_H, 0, 0);   /* 遮罩：把后面的画面压暗 */
+    lv_obj_set_style_bg_color(m, C(C_BLACK), 0);       /* box_new 把纯黑当作"没有背景"，所以这里要再写一次 */
+    lv_obj_set_style_bg_opa(m, LV_OPA_70, 0);
+    lv_obj_add_flag(m, LV_OBJ_FLAG_CLICKABLE);
+    g_cfm = m;
+    lv_obj_t *p = box_new(m, (SCR_W - pw) / 2, (SCR_H - ph) / 2, pw, ph, C_PANEL, 14);
+    lv_obj_add_flag(p, LV_OBJ_FLAG_CLICKABLE);
+    obj_set_glass(p);
+    if (kind == 1) {                     /* 恢复原厂界面是不可逆的方向，边线用红色提醒 */
+        lv_obj_set_style_border_color(p, C(C_WARN), 0);
+        lv_obj_set_style_border_opa(p, LV_OPA_COVER, 0);
+    }
+    label_new(p, 24, 20, pw - 48, F26, C_TEXT, LV_TEXT_ALIGN_LEFT, kind == 1 ? "恢复原厂界面？" : "忘记这个网络？");
+    label_new(p, 24, 70, pw - 48, F20, C_TEXT, LV_TEXT_ALIGN_LEFT, body);
+    btn_new(p, 24, ph - 72, w, 52, "取消", F20, BTN_CONFIRM_NO);
+    lv_obj_t *b = btn_new(p, pw - 24 - w, ph - 72, w, 52, kind == 1 ? "重启并恢复" : "忘记", F20, BTN_CONFIRM_YES);
+    lv_obj_set_style_bg_color(b, C(C_WARN), 0);       /* 红色的按钮：点下去之后设备会重启，或者会删掉一个保存过的网络 */
+    lv_obj_set_style_bg_color(b, C(0xB32B22), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(b, 0, 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(b, 0), C(C_TEXT), 0);
+}
+
+/* ---------- 密码键盘 ---------- */
+/* 界面库里的键盘控件没有启用，这里用按钮拼一个：4 行 10 列，共 40 个键。每张表是一排排键上的文字，
+   每张表必须正好有 40 项（少一项时最后一项是空指针，画键盘时会出错）：
+   第 29 个是"删除"，第 30、31 个用来切换符号和大写，第 39 个是"连接" */
+static const char *const KB_LOWER[40] = {
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
+    "q", "w", "e", "r", "t", "y", "u", "i", "o", "p",
+    "a", "s", "d", "f", "g", "h", "j", "k", "l", "删除",
+    "#+=", "Aa", "z", "x", "c", "v", "b", "n", "m", "连接" };
+static const char *const KB_UPPER[40] = {
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
+    "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P",
+    "A", "S", "D", "F", "G", "H", "J", "K", "L", "删除",
+    "#+=", "aA", "Z", "X", "C", "V", "B", "N", "M", "连接" };
+static const char *const KB_SYM[40] = {
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
+    "@", "#", "$", "_", "&", "-", "+", "(", ")", "/",
+    "*", "\"", "'", ":", ";", "!", "?", ",", "^", "删除",
+    "ABC", "Aa", ".", "\\", "<", ">", "=", "|", "~", "连接" };
+static char g_kb_ssid[WF_SSID], g_kb_psw[64];
+static int g_kb_auth, g_kb_shift, g_kb_sym;
+static lv_obj_t *g_kb_key[40], *g_kb_psw_lbl, *g_kb_show_btn;
+
+static void kb_close(void)
+{
+    if (!g_kb) return;
+    memset(g_kb_psw, 0, sizeof(g_kb_psw));
+    lv_obj_del(g_kb);
+    g_kb = NULL;
+}
+
+static void kb_render(void)
+{
+    const char *const *tbl = g_kb_sym ? KB_SYM : g_kb_shift ? KB_UPPER : KB_LOWER;
+    char s[72];
+    int n = (int)strlen(g_kb_psw);
+    if (!g_kb) return;
+    for (int i = 0; i < 40; i++) {
+        if (tbl[i]) label_set(lv_obj_get_child(g_kb_key[i], 0), tbl[i]);   /* 表里缺项时这一格留空 */
+        else printf("keyboard: table item %d missing\n", i);
+    }
+    lv_obj_set_style_bg_color(g_kb_key[30], C(g_kb_sym ? C_BTN_PR : C_BTN), 0);
+    lv_obj_set_style_bg_color(g_kb_key[31], C(!g_kb_sym && g_kb_shift ? C_BTN_PR : C_BTN), 0);
+    lv_obj_set_style_bg_color(g_kb_key[39], C(n >= 8 ? C_ON_BD : C_BTN), 0);
+    if (g_kb_show) snprintf(s, sizeof(s), "%s_", g_kb_psw);
+    else {
+        for (int i = 0; i < n; i++) s[i] = '*';
+        s[n] = '_';
+        s[n + 1] = '\0';
+    }
+    label_set(g_kb_psw_lbl, s);
+    lv_obj_set_style_text_color(g_kb_psw_lbl, C(C_TEXT), 0);
+    label_set(lv_obj_get_child(g_kb_show_btn, 0), g_kb_show ? "隐藏" : "显示");
+}
+
+static void kb_open(const char *ssid, int auth)
+{
+    if (!g_sheet) return;
+    kb_close();
+    snprintf(g_kb_ssid, sizeof(g_kb_ssid), "%s", ssid);
+    g_kb_psw[0] = '\0';
+    g_kb_auth = auth;
+    g_kb_shift = g_kb_sym = 0;
+    g_kb_show = 0;
+    lv_obj_t *k = box_new(g_sheet, 0, 0, SCR_W, SCR_H, 0, 0);
+    lv_obj_set_style_bg_color(k, C(C_BG), 0);
+    lv_obj_set_style_bg_opa(k, LV_OPA_COVER, 0);
+    lv_obj_add_flag(k, LV_OBJ_FLAG_CLICKABLE);
+    g_kb = k;
+    lv_obj_t *top = box_new(k, 0, 0, SCR_W, TOP_H, C_PANEL, 0);
+    btn_new(top, 12, 10, 76, 36, "取消", F20, BTN_KB_CANCEL);
+    lv_obj_t *l = label_new(top, 104, 13, 600, F26, C_TEXT, LV_TEXT_ALIGN_LEFT, ssid);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    g_kb_show_btn = btn_new(top, SCR_W - 88, 10, 76, 36, "显示", F20, BTN_KB_SHOW);
+    lv_obj_t *f = box_new(k, 16, 68, SCR_W - 32, 64, C_PANEL, 12);
+    lv_obj_set_style_border_width(f, 1, 0);
+    lv_obj_set_style_border_color(f, C(C_BORDER), 0);
+    lv_obj_set_style_border_opa(f, LV_OPA_COVER, 0);
+    label_new(f, 14, 6, 0, F16, C_DIM, LV_TEXT_ALIGN_LEFT, "密码");
+    g_kb_psw_lbl = label_new(f, 64, 14, SCR_W - 32 - 78, F26, C_TEXT, LV_TEXT_ALIGN_LEFT, "");
+    for (int i = 0; i < 40; i++)
+        g_kb_key[i] = btn_new(k, 13 + (i % 10) * 78, 150 + (i / 10) * 68, 72, 60, "", F22, BTN_KB_BASE + i);
+    label_new(k, 0, 428, SCR_W, F20, C_DIM, LV_TEXT_ALIGN_CENTER, "密码是 8 到 63 位。写好后点\"连接\"");
+    kb_render();
+}
+
+static void kb_key(int i)
+{
+    const char *const *tbl = g_kb_sym ? KB_SYM : g_kb_shift ? KB_UPPER : KB_LOWER;
+    int n = (int)strlen(g_kb_psw);
+    if (i < 0 || i >= 40) return;
+    if (i == 29) {
+        if (n > 0) g_kb_psw[n - 1] = '\0';
+    } else if (i == 30) {
+        g_kb_sym = !g_kb_sym;
+    } else if (i == 31) {
+        if (g_kb_sym) g_kb_shift = 1;
+        else g_kb_shift = !g_kb_shift;
+        g_kb_sym = 0;
+    } else if (i == 39) {
+        wf_req_t q;
+        if (n < 8) {                     /* 密码太短：把输入的文字变成红色，提醒还不够长 */
+            lv_obj_set_style_text_color(g_kb_psw_lbl, C(C_WARN), 0);
+            return;
+        }
+        memset(&q, 0, sizeof(q));
+        q.netid = -1;
+        snprintf(q.ssid, sizeof(q.ssid), "%s", g_kb_ssid);
+        snprintf(q.psk, sizeof(q.psk), "%s", g_kb_psw);
+        q.auth = g_kb_auth;
+        kb_close();
+        wf_ask(2, &q);
+        return;
+    } else if (n < 63 && tbl[i]) {
+        g_kb_psw[n] = tbl[i][0];
+        g_kb_psw[n + 1] = '\0';
+    }
+    kb_render();
+}
+
+/* ---------- 二级界面：Wi-Fi 列表、关于本机 ---------- */
+static int g_sheet_kind;                 /* 1：Wi-Fi 列表，2：关于本机 */
+static lv_obj_t *g_wf_list, *g_wf_cur, *g_wf_hint;
+static int g_wf_list_gen = -1;           /* 网络列表是用第几版数据画的 */
+static char g_wf_note[80];               /* 显示 3 秒的提示，例如"这个网络需要企业级认证" */
+static uint32_t g_wf_note_ms;
+
+static void sheet_close(void)
+{
+    if (g_cfm) cfm_close();
+    if (g_kb) kb_close();
+    if (g_sheet) { lv_obj_del(g_sheet); g_sheet = NULL; }
+    g_wf_list = g_wf_cur = g_wf_hint = NULL;
+    g_wf_list_gen = -1;
+    g_wf_note[0] = '\0';
+    pthread_mutex_lock(&g_wf_mu);
+    g_wf_fast = 0;
+    pthread_mutex_unlock(&g_wf_mu);
+}
+
+/* 盖住整个屏幕，顶上一条是"返回"和标题。返回顶栏，方便调用者再往上放按钮 */
+static lv_obj_t *sheet_open(int kind, const char *title)
+{
+    sheet_close();
+    lv_obj_t *s = box_new(lv_layer_top(), 0, 0, SCR_W, SCR_H, 0, 0);   /* 纯黑的底，盖住下面的页面 */
+    lv_obj_set_style_bg_color(s, C(C_BG), 0);
+    lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+    lv_obj_add_flag(s, LV_OBJ_FLAG_CLICKABLE);
+    g_sheet = s;
+    g_sheet_kind = kind;
+    lv_obj_t *top = box_new(s, 0, 0, SCR_W, TOP_H, C_PANEL, 0);
+    btn_new(top, 12, 10, 76, 36, "返回", F20, BTN_SHEET_BACK);
+    label_new(top, 104, 13, 600, F26, C_TEXT, LV_TEXT_ALIGN_LEFT, title);
+    return top;
+}
+
+static void wf_scan_start(void)
+{
+    pthread_mutex_lock(&g_wf_mu);
+    if (g_wf_busy != 2) g_wf_cmd = 1;
+    pthread_mutex_unlock(&g_wf_mu);
+}
+
+static void wf_sheet_open(void)
+{
+    btn_new(sheet_open(1, "Wi-Fi"), SCR_W - 88, 10, 76, 36, "刷新", F20, BTN_WF_REFRESH);
+    g_wf_cur = label_new(g_sheet, 16, 64, SCR_W - 32, F20, C_DIM, LV_TEXT_ALIGN_LEFT, "");
+    g_wf_hint = label_new(g_sheet, 16, 94, SCR_W - 32, F20, C_ACCENT, LV_TEXT_ALIGN_LEFT, "");
+    lv_obj_t *list = box_new(g_sheet, 0, 128, SCR_W, SCR_H - 128, 0, 0);
+    lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);   /* 网络多的时候可以上下滑动 */
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_pad_bottom(list, 8, 0);
+    g_wf_list = list;
+    g_wf_list_gen = -1;
+    g_wf_note[0] = '\0';
+    pthread_mutex_lock(&g_wf_mu);
+    g_wf_fast = 1;
+    if (g_wf_busy != 2) g_wf_res = 0;
+    g_wf_cmd = 1;
+    pthread_mutex_unlock(&g_wf_mu);
+}
+
+static void wf_row_click(int i)
+{
+    wf_ap_t a;
+    wf_req_t q;
+    int ok;
+    pthread_mutex_lock(&g_wf_mu);
+    ok = i >= 0 && i < g_wf_nap && g_wf_busy != 2;
+    a = g_wf_ap[ok ? i : 0];
+    pthread_mutex_unlock(&g_wf_mu);
+    if (!ok) return;
+    if (a.auth == 3) {
+        snprintf(g_wf_note, sizeof(g_wf_note), "这个网络需要企业级认证，设备不支持");
+        g_wf_note_ms = now_ms();
+        return;
+    }
+    memset(&q, 0, sizeof(q));
+    snprintf(q.ssid, sizeof(q.ssid), "%s", a.ssid);
+    q.netid = -1;
+    if (a.netid >= 0 || a.auth == 0) {    /* 保存过的网络用保存的密码；开放网络不需要密码 */
+        q.netid = a.netid;
+        q.auth = a.auth;
+        wf_ask(2, &q);
+    } else {
+        kb_open(a.ssid, a.auth);          /* 其余的网络要输入密码 */
+    }
+}
+
+/* Wi-Fi 列表：按后台线程准备好的数据重画网络列表 */
+static void wf_list_draw(const wf_ap_t *ap, int nap, const char *cur, int st)
+{
+    static const char *const AUTH_NAME[4] = { "开放网络", "WEP", "需要密码", "企业级" };
+    char t[32];
+    lv_obj_clean(g_wf_list);
+    for (int i = 0; i < nap; i++) {
+        int conn = st == 5 && cur[0] && !strcmp(ap[i].ssid, cur);
+        int bars = ap[i].level >= -60 ? 3 : ap[i].level >= -75 ? 2 : ap[i].level ? 1 : 0;
+        lv_obj_t *r = box_new(g_wf_list, 16, 8 + i * 62, SCR_W - 32, 56, C_PANEL, 12);
+        lv_obj_set_style_border_width(r, conn ? 2 : 1, 0);
+        lv_obj_set_style_border_color(r, C(conn ? C_ON_BD : C_BORDER), 0);
+        lv_obj_set_style_border_opa(r, LV_OPA_COVER, 0);
+        lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(r, panel_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(BTN_WF_ROW + i));
+        lv_obj_t *l = label_new(r, 16, 15, 380, F22, conn ? C_ON_BD : C_TEXT, LV_TEXT_ALIGN_LEFT, ap[i].ssid);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+        for (int k = 0; k < 3; k++)       /* 信号强度：三根竖条，信号越强点亮的越多 */
+            lv_obj_clear_flag(box_new(r, 408 + k * 11, 41 - (8 + k * 6), 7, 8 + k * 6, k < bars ? C_TEXT : C_BORDER, 2),
+                              LV_OBJ_FLAG_CLICKABLE);   /* 竖条不接收点击，点在它上面也算点了这一行 */
+        if (conn) snprintf(t, sizeof(t), "%s", "已连接");
+        else if (ap[i].netid >= 0) snprintf(t, sizeof(t), "%s", ap[i].level ? "已保存" : "已保存，不在附近");
+        else snprintf(t, sizeof(t), "%s", AUTH_NAME[ap[i].auth >= 0 && ap[i].auth <= 3 ? ap[i].auth : 3]);
+        label_new(r, 448, 18, 170, F16, conn ? C_ON_BD : C_DIM, LV_TEXT_ALIGN_LEFT, t);
+        if (ap[i].netid >= 0) btn_new(r, SCR_W - 32 - 16 - 72, 10, 72, 36, "忘记", F16, BTN_WF_FORGET + i);
+    }
+    if (!nap) label_new(g_wf_list, 0, 32, SCR_W, F20, C_DIM, LV_TEXT_ALIGN_CENTER, "没有找到网络");
+}
+
+static int about_row(lv_obj_t *s, int y, const char *name, const char *value)
+{
+    lv_obj_t *c = box_new(s, 16, y, SCR_W - 32, 46, C_PANEL, 12);
+    lv_obj_set_style_border_width(c, 1, 0);
+    lv_obj_set_style_border_color(c, C(C_BORDER), 0);
+    lv_obj_set_style_border_opa(c, LV_OPA_COVER, 0);
+    label_new(c, 16, 11, 240, F20, C_DIM, LV_TEXT_ALIGN_LEFT, name);
+    lv_obj_t *l = label_new(c, 264, 11, SCR_W - 32 - 264 - 16, F20, C_TEXT, LV_TEXT_ALIGN_LEFT, value);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    return y + 50;
+}
+
+static void about_sheet_open(void)
+{
+    char v[96], ip[24] = "", mac[24] = "", ver[24] = "";
+    struct ifreq ifr;
+    struct statfs fs;
+    FILE *f;
+    sheet_open(2, "关于本机");
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);        /* 网络地址：问系统网卡 wlan0 的地址 */
+    if (fd >= 0) {
+        memset(&ifr, 0, sizeof(ifr));
+        snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "wlan0");
+        if (ioctl(fd, SIOCGIFADDR, &ifr) == 0) {
+            struct sockaddr_in *sa = (struct sockaddr_in *)&ifr.ifr_addr;
+            if (sa->sin_addr.s_addr != 0) snprintf(ip, sizeof(ip), "%s", inet_ntoa(sa->sin_addr));
+        }
+        close(fd);
+    }
+    f = fopen("/sys/class/net/wlan0/address", "r");
+    if (f) { if (fscanf(f, "%23s", mac) != 1) mac[0] = '\0'; fclose(f); }
+    f = fopen("/var/upgrade/.xiaozhi_version", "r");
+    if (f) { if (fscanf(f, "%23s", ver) != 1) ver[0] = '\0'; fclose(f); }
+    read_sysinfo();
+    int y = TOP_H + 10;                 /* 从顶栏下面开始，八行正好放到屏幕底部 */
+    y = about_row(g_sheet, y, "设备型号", "智伴 1X（GS705B）");
+    y = about_row(g_sheet, y, "网络地址", ip[0] ? ip : "没有连接网络");
+    y = about_row(g_sheet, y, "MAC 地址", mac[0] ? mac : "未知");
+    if (g_batt < 0) snprintf(v, sizeof(v), "未知");
+    else snprintf(v, sizeof(v), "%d%%，%s", g_batt, g_batt_chg ? "正在充电" : "使用电池");
+    y = about_row(g_sheet, y, "电量", v);
+    if (statfs("/var/upgrade", &fs) == 0) {      /* 内部存储：xzui 所在的分区 */
+        unsigned long long total = (unsigned long long)fs.f_blocks * fs.f_bsize;
+        unsigned long long used = (unsigned long long)(fs.f_blocks - fs.f_bfree) * fs.f_bsize;
+        snprintf(v, sizeof(v), "已用 %llu.%llu MB，共 %llu.%llu MB", used >> 20, used % 1048576 / 104858,
+                 total >> 20, total % 1048576 / 104858);
+    } else v[0] = '\0';
+    y = about_row(g_sheet, y, "内部存储", v[0] ? v : "未知");
+    y = about_row(g_sheet, y, "小智版本", ver[0] ? ver : "未知");
+    snprintf(v, sizeof(v), "xzui，%s 编译", __DATE__);
+    y = about_row(g_sheet, y, "界面程序", v);
+    y = about_row(g_sheet, y, "桌面", g_stub ? "xzui 顶替了原厂桌面" : "与原厂桌面同时运行");
+}
+
+/* 每 300 毫秒一次：把后台线程拿到的 Wi-Fi 数据和当前音量显示到界面上（文字没有变化时不会重画） */
+static void settings_refresh(void)
+{
+    static wf_ap_t ap[WF_MAX];
+    char cur[WF_SSID], ip[20], target[WF_SSID], h[96];
+    int nap = 0, busy = 0, res = 0, gen = 0, st = 0;
+    pthread_mutex_lock(&g_wf_mu);
+    if (g_sheet && g_sheet_kind == 1) {
+        nap = g_wf_nap;
+        memcpy(ap, g_wf_ap, sizeof(ap));
+    }
+    snprintf(cur, sizeof(cur), "%s", g_wf_ssid);
+    snprintf(ip, sizeof(ip), "%s", g_wf_ip);
+    snprintf(target, sizeof(target), "%s", g_wf_target);
+    busy = g_wf_busy;
+    res = g_wf_res;
+    gen = g_wf_gen;
+    st = g_wf_st;
+    pthread_mutex_unlock(&g_wf_mu);
+    if (g_set_wifi_val) {                /* 设置页上的 Wi-Fi 一行：显示当前连接的网络 */
+        int conn = st == 5 && cur[0];
+        label_set(g_set_wifi_val, conn ? cur : "未连接");
+        lv_obj_set_style_text_color(g_set_wifi_val, C(conn ? C_ON_BD : C_DIM), 0);
+    }
+    if (!g_sheet || g_sheet_kind != 1) return;
+    int col = C_DIM;
+    h[0] = '\0';
+    if (g_wf_note[0]) {
+        if ((uint32_t)(now_ms() - g_wf_note_ms) < 3000) { snprintf(h, sizeof(h), "%s", g_wf_note); col = C_WARN; }
+        else g_wf_note[0] = '\0';
+    }
+    if (!h[0]) {
+        if (busy == 1) { snprintf(h, sizeof(h), "正在扫描附近的网络..."); col = C_ACCENT; }
+        else if (busy == 2) { snprintf(h, sizeof(h), "正在连接到 %s ...", target); col = C_ACCENT; }
+        else if (res == 1) { snprintf(h, sizeof(h), "已连接到 %s", target); col = C_ON_BD; }
+        else if (res == 2) { snprintf(h, sizeof(h), "连接失败，请再试一次"); col = C_WARN; }
+        else if (res == 3) { snprintf(h, sizeof(h), "连接失败，密码可能不对"); col = C_WARN; }
+        else snprintf(h, sizeof(h), "点一个网络就能连接。需要密码的网络会弹出键盘");
+    }
+    label_set(g_wf_hint, h);
+    lv_obj_set_style_text_color(g_wf_hint, C(col), 0);
+    if (st == 5 && cur[0]) snprintf(h, sizeof(h), "当前连接：%s    %s", cur, ip);
+    else snprintf(h, sizeof(h), "当前连接：没有连接");
+    label_set(g_wf_cur, h);
+    if (gen != g_wf_list_gen) {
+        g_wf_list_gen = gen;
+        wf_list_draw(ap, nap, cur, st);
+    }
+}
+
+static void timer_settings(lv_timer_t *t)
+{
+    LV_UNUSED(t);
+    settings_refresh();
+}
+
+static void dbg_cfm_timer(lv_timer_t *t);
+
+/* 调试：环境变量 XZ_SHEET。设备上没法代点屏幕，用它直接打开设置页的各个二级界面：
+   wifi（网络列表）、about（关于本机）、kb（密码键盘）、cfm（确认框）、stock（恢复原厂界面的确认框）；
+   另有 loud（切换一次大音量模式）、led（切换一次呼吸灯）、vol（音量加一档） */
+static void dbg_sheet_timer(lv_timer_t *t)
+{
+    const char *s = getenv("XZ_SHEET");
+    lv_timer_del(t);
+    if (!strcmp(s, "wifi")) wf_sheet_open();
+    else if (!strcmp(s, "about")) about_sheet_open();
+    else if (!strcmp(s, "kb")) { wf_sheet_open(); kb_open("Test-Network", 2); }
+    else if (!strcmp(s, "cfm")) { wf_sheet_open(); lv_timer_create(dbg_cfm_timer, 8000, NULL); }
+    else if (!strcmp(s, "stock")) { wf_sheet_open(); cfm_open(1, -1); }
+    else if (!strcmp(s, "loud")) loud_set(!g_loud);
+    else if (!strcmp(s, "led")) led_set(!g_led);
+    else if (!strcmp(s, "vol")) vol_set(g_vol + VOL_STEP);
+}
+
+static void dbg_cfm_timer(lv_timer_t *t)
+{
+    lv_timer_del(t);
+    cfm_open(2, 0);          /* 列表里第一个网络是当前连接的网络，它保存过，所以会出现"忘记"的确认框 */
+}
+
 /* ---------- 板块：设置 ----------
-   布局是左右两列、上下两行，共四张卡：息屏时间、立即息屏、屏幕亮度、原厂设置。
-   这里每一项都只在用户点了之后才起作用；不进这一页、不点这些按钮时，设备的行为和没有这一页时完全一样。 */
+   左边一列四项：Wi-Fi、息屏时间、屏幕亮度、立即息屏；右边一列四项：大音量模式、呼吸灯、关于本机、
+   临时恢复原厂界面。这里的每一项都只在用户点了之后才起作用；不进这一页、不点这些按钮时，
+   设备的行为和没有这一页时完全一样。 */
 static const int SCR_SECS[4] = { 0, 30, 60, 300 };      /* 息屏时间的四个选项（秒），0 表示常亮 */
 static const int BRIGHT_VALS[4] = { 800, 600, 400, 200 };   /* 屏幕亮度的四个档位，范围是 0 到 900；400 是系统默认的亮度 */
 static lv_obj_t *g_set_scr_btn[4];
@@ -2363,47 +3672,92 @@ static void bright_set(int i)
     prefs_save();
 }
 
-/* 一张带四个选项按钮的卡片（息屏时间和屏幕亮度共用）：当前选中的那一项用蓝色突出 */
-static lv_obj_t *set_card_4(lv_obj_t *tile, int x, int y, int w, int h, const char *title,
-                            const char *const names[4], const int values[4], int cur,
-                            lv_obj_t **btns, int id_base)
+static lv_obj_t *g_set_scr_btn[4];
+static lv_obj_t *g_set_bri_btn[4];
+
+/* 设置页的一行：圆角的深色面板，名称在左边（title 为空时只画出面板） */
+static lv_obj_t *set_row(lv_obj_t *tile, int x, int y, int w, int h, const char *title)
 {
-    lv_obj_t *c = fn_card(tile, x, y, w, h, title);
-    const int bw = (w - 32 - 30) / 4;
+    lv_obj_t *c = box_new(tile, x, y, w, h, C_PANEL, 14);
+    lv_obj_set_style_border_width(c, 1, 0);
+    lv_obj_set_style_border_color(c, C(C_BORDER), 0);
+    lv_obj_set_style_border_opa(c, LV_OPA_COVER, 0);
+    if (title[0]) label_new(c, 16, (h - 30) / 2, 0, F22, C_TEXT, LV_TEXT_ALIGN_LEFT, title);
+    return c;
+}
+
+/* 一行里的四个选项按钮（息屏时间和屏幕亮度共用）：当前选中的那一个用蓝色突出 */
+static void set_seg(lv_obj_t *c, int x, int y, const char *const names[4], const int values[4], int cur,
+                    int id_base, lv_obj_t **btns)
+{
     for (int i = 0; i < 4; i++) {
-        btns[i] = btn_new(c, 16 + i * (bw + 10), 52, bw, 52, names[i], F20, id_base + i);
+        btns[i] = btn_new(c, x + i * 78, y, 72, 44, names[i], F20, id_base + i);
         lv_obj_set_style_bg_color(btns[i], C(values[i] == cur ? C_BTN_PR : C_BTN), 0);
     }
-    return c;
 }
 
 static void build_set_tile(lv_obj_t *tile)
 {
-    const int W1 = SCR_W - 40 - 276 - 12;            /* 左边一列的宽度 */
-    const int x1 = 20, x2 = SCR_W - 20 - 276;
+    const int W1 = 470, W2 = 274;                  /* 左边一列、右边一列的宽度 */
+    const int x1 = 20, x2 = SCR_W - 20 - W2;
+    const int H1 = 97, H2 = 98;                    /* 左边、右边每一行的高度 */
     static const char *const SCR_NAME[4] = { "常亮", "30 秒", "1 分钟", "5 分钟" };
     static const char *const BRI_NAME[4] = { "最亮", "亮", "标准", "较暗" };
 
-    /* 息屏时间 */
-    lv_obj_t *c = set_card_4(tile, x1, 6, W1, 200, "息屏时间", SCR_NAME, SCR_SECS, g_scr_sec, g_set_scr_btn, BTN_SCR_BASE);
-    label_new(c, 16, 122, W1 - 32, F16, C_DIM, LV_TEXT_ALIGN_LEFT,
-              "超过设定的时间没有操作，屏幕会自动关闭。\n屏幕关闭后，点一下屏幕或者按任意键就能点亮。\n小智开始对话时，屏幕也会自动点亮。");
+    /* Wi-Fi：右边显示当前连接的网络。点这一行打开网络列表 */
+    lv_obj_t *c = set_row(tile, x1, 2, W1, H1, "Wi-Fi");
+    lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(c, panel_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)BTN_WF_OPEN);
+    g_set_wifi_val = label_new(c, 150, (H1 - 24) / 2, W1 - 150 - 40, F20, C_DIM, LV_TEXT_ALIGN_RIGHT, "");
+    lv_label_set_long_mode(g_set_wifi_val, LV_LABEL_LONG_DOT);
+    label_new(c, W1 - 34, (H1 - 26) / 2, 0, F22, C_DIM, LV_TEXT_ALIGN_LEFT, ">");
 
-    /* 立即息屏 */
-    c = fn_card(tile, x2, 6, 276, 200, "屏幕");
-    btn_new(c, 16, 52, 244, 52, "立即息屏", F20, BTN_SCR_OFF_NOW);
-    label_new(c, 16, 122, 244, F16, C_DIM, LV_TEXT_ALIGN_LEFT, "按下后屏幕马上关闭。\n点亮屏幕后回到这一页。");
+
+    /* 息屏时间 */
+    c = set_row(tile, x1, 2 + H1 + 10, W1, H1, "息屏时间");
+    set_seg(c, 148, (H1 - 44) / 2, SCR_NAME, SCR_SECS, g_scr_sec, BTN_SCR_BASE, g_set_scr_btn);
 
     /* 屏幕亮度。没有选过时把"标准"显示为当前档位，这时不去改动系统的亮度 */
-    c = set_card_4(tile, x1, 218, W1, 200, "屏幕亮度", BRI_NAME, BRIGHT_VALS, g_bright ? g_bright : 400,
-                   g_set_bri_btn, BTN_BRI_BASE);
-    label_new(c, 16, 122, W1 - 32, F16, C_DIM, LV_TEXT_ALIGN_LEFT,
-              "四档亮度可选，选好之后会保存下来，重启后仍然有效。\n没有选过时，亮度由系统自己决定。");
+    c = set_row(tile, x1, 2 + (H1 + 10) * 2, W1, H1, "屏幕亮度");
+    set_seg(c, 148, (H1 - 44) / 2, BRI_NAME, BRIGHT_VALS, g_bright ? g_bright : 400, BTN_BRI_BASE, g_set_bri_btn);
 
-    /* 原厂设置 */
-    c = fn_card(tile, x2, 218, 276, 200, "原厂设置");
-    btn_new(c, 16, 52, 244, 52, "打开原厂设置", F20, BTN_STOCK_SETTING);
-    label_new(c, 16, 122, 244, F16, C_DIM, LV_TEXT_ALIGN_LEFT, "打开设备自带的设置界面。\n退出后自动回到本界面。");
+    /* 立即息屏 */
+    btn_new(tile, x1, 2 + (H1 + 10) * 3, W1, H1, "立即息屏", F22, BTN_SCR_OFF_NOW);
+
+    /* 右边一列：大音量模式、呼吸灯 */
+    c = set_row(tile, x2, 1, W2, H2, "");
+    label_new(c, 16, 16, 0, F22, C_TEXT, LV_TEXT_ALIGN_LEFT, "大音量模式");
+    g_set_loud_st = label_new(c, 16, 54, 160, F16, C_DIM, LV_TEXT_ALIGN_LEFT, "");
+    g_set_loud_sw = sw_new(c, W2 - 68, 34, BTN_LOUD);
+    sw_set(g_set_loud_sw, g_loud);
+    sw_status(g_set_loud_st, g_loud);
+
+    c = set_row(tile, x2, 1 + H2 + 10, W2, H2, "");
+    label_new(c, 16, 16, 0, F22, C_TEXT, LV_TEXT_ALIGN_LEFT, "呼吸灯");
+    g_set_led_st = label_new(c, 16, 54, 160, F16, C_DIM, LV_TEXT_ALIGN_LEFT, "");
+    g_set_led_sw = sw_new(c, W2 - 68, 34, BTN_LED);
+    sw_set(g_set_led_sw, g_led);
+    sw_status(g_set_led_st, g_led);
+
+    /* 关于本机 */
+    c = set_row(tile, x2, 1 + (H2 + 10) * 2, W2, H2, "");
+    lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(c, panel_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)BTN_ABOUT);
+    label_new(c, 16, 16, 0, F22, C_TEXT, LV_TEXT_ALIGN_LEFT, "关于本机");
+    label_new(c, 16, 54, 200, F16, C_DIM, LV_TEXT_ALIGN_LEFT, "型号、地址、版本");
+    label_new(c, W2 - 34, 36, 0, F22, C_DIM, LV_TEXT_ALIGN_LEFT, ">");
+
+    /* 临时恢复原厂界面：只在 xzui 顶替了原厂桌面时才有 */
+    if (g_stub) {
+        c = set_row(tile, x2, 1 + (H2 + 10) * 3, W2, H2, "");
+        lv_obj_t *b = btn_new(c, 16, 27, W2 - 32, 44, "临时恢复原厂界面", F20, BTN_STOCK_UI);
+        lv_obj_set_style_border_width(b, 1, 0);
+        lv_obj_set_style_border_color(b, C(C_WARN), 0);
+        lv_obj_set_style_border_opa(b, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(b, 0), C(C_WARN), 0);
+    }
+    int v = vol_get();                 /* 设置页上要显示当前的音量 */
+    if (v >= 0) g_vol = v;
 }
 
 /* 调试：XZ_STOCK=1 启动 3 秒后打开原厂设置；XZ_SCRNOW=1 启动 1 秒后息屏（配合 XZ_KEY 验证按键能点亮屏幕） */
@@ -3080,6 +4434,47 @@ static void fn_detail_show(int k)
     fn_update();
 }
 
+/* ---------- 循环翻页 ----------
+   第一页的前一页是最后一页，最后一页的下一页是第一页。拖出边界超过 12 像素才算（界面库对拖出边界的距离压得很小，一次很长的拖动也只有二三十像素）。 */
+static int g_tv_wrap;            /* 这次拖动松手后要不要跳页：1 跳到最后一页，-1 跳到第一页，0 不跳 */
+static int g_tv_wrap_dbg;        /* 调试 */
+static uint32_t g_tv_up_ms;      /* 手指松开的时刻 */
+
+/* 每 50 毫秒看一次。手指还按着时只判断要不要跳，松手后才跳。
+   在第一页按下并把手指向右拖（内容拖不出左边界），松手后跳到最后一页；在最后一页按下并向左拖，松手后跳到第一页。
+   按下时所在的页才算数：从第二页往右拖回来的途中即使经过第一页，也不会跳到最后一页。
+   拖动不到 80 像素、或者主要是上下方向的拖动，都不算。 */
+static void tv_loop_check(void)
+{
+    static int was_down;
+    if (g_npages < 2) return;
+    int max = (g_npages - 1) * SCR_W;
+    if (t_down) {
+        if (!was_down) { g_drag_x0 = t_x; g_drag_y0 = t_y; g_drag_page = g_page; }   /* 刚按下：记下位置和所在的页 */
+        was_down = 1;
+        int sx = (int)lv_obj_get_scroll_x(g_tv);  /* 已经向右滚过的距离：第一页是 0，每翻一页增加一屏的宽度 */
+        int dx = t_x - g_drag_x0, dy = t_y - g_drag_y0;
+        g_tv_wrap = 0;
+        if (g_drag_page == 0 && sx < 12 && dx > 80 && dx > LV_ABS(dy) * 2) g_tv_wrap = 1;
+        else if (g_drag_page == g_npages - 1 && sx > max - 12 && dx < -80 && -dx > LV_ABS(dy) * 2) g_tv_wrap = -1;
+        if (g_tv_wrap != g_tv_wrap_dbg) {          /* 调试：环境变量 XZ_CLICKDBG */
+            g_tv_wrap_dbg = g_tv_wrap;
+            if (getenv("XZ_CLICKDBG")) printf("[LOOP] page=%d sx=%d dx=%d dy=%d wrap=%d\n", g_drag_page, sx, dx, dy, g_tv_wrap);
+        }
+        return;
+    }
+    if (was_down) {                              /* 手指刚松开：界面库还会做回弹和惯性滑动，马上跳页会被它带偏到相邻的页 */
+        was_down = 0;
+        g_tv_up_ms = now_ms();
+        return;
+    }
+    if (!g_tv_wrap) return;
+    uint32_t since = now_ms() - g_tv_up_ms;      /* 等它做完：至少 150 毫秒，最长 1.5 秒 */
+    if (since < 150 || (lv_anim_get(g_tv, NULL) && since < 1500)) return;
+    lv_obj_set_tile_id(g_tv, g_tv_wrap > 0 ? g_npages - 1 : 0, 0, LV_ANIM_OFF);
+    g_tv_wrap = 0;
+}
+
 static void build_pages(void)
 {
     int cur = g_page;
@@ -3100,10 +4495,17 @@ static void build_pages(void)
     g_fn_rx = g_fn_tx = g_fn_disk_list = g_fn_disk2 = NULL;
     g_fn_cpu_arc = g_fn_mem_arc = g_fn_disk_arc = g_fn_disk_pct = NULL;
     g_fn_ov = NULL;
+    g_dlg_log = NULL;
+    g_dlg_state_lbl = NULL;
     memset(&g_fd, 0, sizeof(g_fd));      /* 详情页的控件全部作废（指针清零） */
     g_fd.core_n = -1;
     g_fn_view = 0; g_fn_dt_kind = 0;
     g_card_n = 0;
+    /* 设置页上的控件随页面一起删除了，指针要清掉 */
+    g_set_wifi_val = NULL;
+    g_set_loud_sw = g_set_led_sw = g_set_loud_st = g_set_led_st = NULL;
+    memset(g_set_scr_btn, 0, sizeof(g_set_scr_btn));
+    memset(g_set_bri_btn, 0, sizeof(g_set_bri_btn));
 
     g_tv = lv_tileview_create(g_scr);
     lv_obj_remove_style_all(g_tv);
@@ -3115,13 +4517,14 @@ static void build_pages(void)
 
     /* 页面顺序见 g_pk：第 0 页是智能家居，中间依次是配置了地址的飞牛信息、电脑信息，最后一页是设置 */
     int col = 0;
-    lv_obj_t *t = tile_new(col, LV_DIR_RIGHT);
+    lv_obj_t *t = tile_new(col, g_npages > 1 ? LV_DIR_HOR : LV_DIR_RIGHT);   /* 第一页：向右拖出边界后跳到最后一页 */
     build_ha_tile(t);
     if (page_of(PK_FN) > col) { col++; t = tile_new(col, LV_DIR_HOR); build_fn_tile(t); }
     if (page_of(PK_PC) > col) { col++; t = tile_new(col, LV_DIR_HOR); build_pc_tile(t); }
+    if (page_of(PK_SET) > col) { col++; t = tile_new(col, LV_DIR_HOR); build_set_tile(t); }
     col++;
-    t = tile_new(col, LV_DIR_LEFT);
-    build_set_tile(t);
+    t = tile_new(col, LV_DIR_HOR);             /* 最后一页：向左拖出边界后跳到第一页 */
+    build_dialog_tile(t);
 
     if (cur < 0 || cur >= g_npages) cur = 0;
     lv_obj_set_tile_id(g_tv, cur, 0, LV_ANIM_OFF);
@@ -3165,7 +4568,7 @@ static void build_static(void)
     lv_obj_clear_flag(g_scr, LV_OBJ_FLAG_SCROLLABLE);
     printf("  screen ok\n");
 
-    lv_obj_t *top = box_new(g_scr, 0, 0, SCR_W, TOP_H, C_PANEL, 0);
+    lv_obj_t *top = box_new(g_scr, 0, 0, SCR_W, TOP_H, C_PANEL, 0);   /* 顶栏：一条淡淡的玻璃 */
     printf("  top box ok\n");
     g_title = label_new(top, 20, 12, 0, F26, C_TEXT, LV_TEXT_ALIGN_LEFT, "智能家居");
     printf("  title label ok\n");
@@ -3194,9 +4597,7 @@ static void build_static(void)
 
     /* 浮动音量条：按音量键时弹出，3 秒后隐藏（默认隐藏） */
     g_volpop = box_new(g_scr, 200, SCR_H - 140, 400, 76, C_PANEL, 12);
-    lv_obj_set_style_border_width(g_volpop, 1, 0);
-    lv_obj_set_style_border_color(g_volpop, C(C_BORDER), 0);
-    lv_obj_set_style_border_opa(g_volpop, LV_OPA_COVER, 0);
+    obj_set_glass(g_volpop);
     g_volpop_lbl = label_new(g_volpop, 16, 8, 368, F22, C_TEXT, LV_TEXT_ALIGN_CENTER, "音量 100%");
     box_new(g_volpop, 16, 44, VOLPOP_TRACK_W, 16, C_BTN, 8);           /* 槽 */
     g_volpop_bar = box_new(g_volpop, 16, 44, VOLPOP_TRACK_W, 16, C_ACCENT, 8);  /* 填充 */
@@ -3255,6 +4656,10 @@ int main(void)
     sigaction(SIGFPE, &sa, NULL);
 
     if (fb_open()) return 1;
+    /* 原厂桌面被替身程序顶替时（见"替身模式"一节），屏幕由 xzui 接管 */
+    g_stub = launcher_is_stub();
+    printf("stub mode %s\n", g_stub ? "on" : "off (stock launcher is running)");
+    if (g_stub) fb_takeover();
     if (font_init()) return 1;
 
     lv_init();
@@ -3283,6 +4688,8 @@ int main(void)
     lv_timer_create(timer_sysinfo, 5000, NULL);
     lv_timer_create(timer_pc, 3000, NULL);      /* 电脑信息定时刷新 */
     lv_timer_create(timer_fn, 1000, NULL);      /* 飞牛信息每秒刷新（走势图每秒进一个点） */
+    lv_timer_create(timer_settings, 300, NULL); /* 设置页和 Wi-Fi 列表的刷新 */
+    if (g_stub) lv_timer_create(timer_dialog, 200, NULL);   /* 替身模式：对话页的刷新 */
     printf("timers ok\n");
     /* 麦克风输入模式设 i2s（板载麦走 i2s；默认 hdmi 会让语音唤醒收不到声音） */
     system("tinymix \"audio input mode switch\" i2s >/dev/null 2>&1");
@@ -3292,9 +4699,10 @@ int main(void)
     g_mod_on = access(XZMOD_FILE, R_OK) == 0;    /* 有占位模块文件才用"让 launcher 停止重画"的办法 */
     printf("module mode %s\n", g_mod_on ? "on" : "off (no " XZMOD_FILE ")");
     mod_ensure();
-    {   /* 盯着 launcher 翻页、翻页后立刻补帧的线程 */
+    {   /* 盯着 launcher 翻页、翻页后立刻补帧的线程。替身模式下原厂桌面不运行，没有人翻页，
+           这个线程每毫秒查询一次显示位置只会白白占用处理器，所以不启动 */
         pthread_t tid;
-        if (pthread_create(&tid, NULL, cover_thread, NULL) == 0) { pthread_detach(tid); printf("cover thread ok\n"); }
+        if (!g_stub && pthread_create(&tid, NULL, cover_thread, NULL) == 0) { pthread_detach(tid); printf("cover thread ok\n"); }
     }
 
     g_tfd = open(TOUCH_DEV, O_RDONLY | O_NONBLOCK);
@@ -3313,11 +4721,20 @@ int main(void)
     if (ha_start_worker()) printf("ha worker start failed\n");
     /* 读取配置后确定有哪些页面：智能家居总在第一页，设置总在最后一页；中间两页只在配置了地址时才有 */
     prefs_load();
+    {   /* Wi-Fi 的命令都在这个后台线程里发 */
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, wf_worker, NULL) == 0) pthread_detach(tid);
+        else printf("wifi worker start failed\n");
+    }
+    /* 大音量模式和呼吸灯的状态原厂不保存，按设置文件里的记录恢复 */
+    if (g_loud) { int v = 1; if (svc_call("msg_server", 0x458, 0, &v, 4, NULL, 0) != 0) printf("loud mode: restore failed\n"); }
+    if (g_led) { int v = 1; if (svc_call("mqtt_custom_server", 0x2cec, 0, &v, 4, NULL, 0) != 0) printf("led: restore failed\n"); }
     g_act_ms = now_ms();
     g_npages = 1;
     if (xz_conf(XC_FN_HOST)[0]) g_pk[g_npages++] = PK_FN;
     if (xz_conf(XC_PC_HOST)[0]) g_pk[g_npages++] = PK_PC;
     g_pk[g_npages++] = PK_SET;
+    if (g_stub) g_pk[g_npages++] = PK_DLG;      /* 对话页只在替身模式下才有，放在最后一页 */
     printf("config: %d page(s), ha=%s\n", g_npages, xz_conf(XC_HA_HOST)[0] ? "set" : "not set");
     {   /* 电脑信息后台线程：独立拉取，避免主线程被 HTTP 阻塞卡 UI */
         pthread_t tid;
@@ -3355,6 +4772,7 @@ int main(void)
     if (getenv("XZ_KEY")) lv_timer_create(dbg_key_timer, 3000, NULL);   /* 调试：3 秒后模拟按一次键 */
     if (getenv("XZ_STOCK")) lv_timer_create(dbg_stock_timer, 3000, NULL);   /* 调试：打开原厂设置 */
     if (getenv("XZ_SCRNOW")) lv_timer_create(dbg_scr_timer, 1000, NULL);     /* 调试：息屏 */
+    if (getenv("XZ_SHEET")) lv_timer_create(dbg_sheet_timer, 3000, NULL);    /* 调试：打开设置页的二级界面 */
 
     uint32_t last_tick = now_ms(), last_log = 0, last_report = last_tick;
     for (;;) {
@@ -3368,8 +4786,9 @@ int main(void)
         uint32_t dt = now_ms() - t0;
         if (g_perf_on && dt > g_perf_handler_ms_max) g_perf_handler_ms_max = dt;
 
-        /* 小智一被唤醒，launcher 立刻开始画对话界面，所以要盯紧日志、尽快让屏 */
-        if (now - last_log > 10) { last_log = now; poll_log(); }
+        /* 小智一被唤醒，launcher 立刻开始画对话界面，所以要盯紧日志、尽快让屏。
+           替身模式下不需要这么急（对话状态由 poll_state 每 100 毫秒读状态文件），日志每 100 毫秒看一次就够 */
+        if (now - last_log > (g_stub ? 100u : 10u)) { last_log = now; poll_log(); poll_state(); }
 
         if (g_perf_on && now - last_report > 5000) {
             printf("perf: blits=%lu px=%lu blit_max=%lums handler_max=%lums fast=%lu\n",
